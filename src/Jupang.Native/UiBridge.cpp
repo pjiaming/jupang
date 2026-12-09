@@ -54,7 +54,7 @@ bool UiBridge::launch() {
     reader = std::thread([this, childId = child.dwProcessId] {
         uint32_t message[3]{};
         while (ReadAll(output, message, sizeof(message))) {
-            if (message[0] != ProtocolVersion || message[1] < uint32_t(UiEvent::State) || message[1] > uint32_t(UiEvent::ExitHost)) break;
+            if (message[0] != ProtocolVersion || message[1] < uint32_t(UiEvent::State) || message[1] > uint32_t(UiEvent::Presented)) break;
             PostMessageW(host, WM_UI_EVENT, message[1], message[2]);
         }
         PostMessageW(host, WM_UI_EVENT, 0, childId);

@@ -11,6 +11,7 @@
 - **直接复制**：复制已读取的选区，无需调用模型；支持部分网页的禁止复制场景。
 - **自选模型**：支持 DeepSeek、OpenAI、Claude、Gemini 和自定义 OpenAI 兼容服务，可管理多条命名连接。
 - **桌面交互**：浮条按钮可长按拖动排序，结果卡可拖动、置顶；支持明暗主题、跟随系统和开机启动。
+- **立即展开**：点击翻译或解释后先显示原生加载卡，准备好结果界面后自动交接；加载中点击外部可取消。
 - **轻量常驻**：C++ 原生浮条与托盘，结果卡和设置按需加载。本机交互后待机专用工作集约 9 MiB，实际占用随环境变化。
 
 ## 下载与使用
@@ -21,8 +22,8 @@
 
 | 方式 | 文件 | 使用方法 |
 | --- | --- | --- |
-| 安装版（推荐） | [Jupang-1.0.0-Windows-x64-Setup.exe](https://github.com/pjiaming/jupang/releases/download/v1.0.0/Jupang-1.0.0-Windows-x64-Setup.exe) | 双击安装，从桌面或开始菜单启动 |
-| 免安装版 | [Jupang-1.0.0-Windows-x64-Portable.zip](https://github.com/pjiaming/jupang/releases/download/v1.0.0/Jupang-1.0.0-Windows-x64-Portable.zip) | 完整解压到固定文件夹，运行 `Jupang.exe` |
+| 安装版（推荐） | [Jupang-1.0.1-Windows-x64-Setup.exe](https://github.com/pjiaming/jupang/releases/download/v1.0.1/Jupang-1.0.1-Windows-x64-Setup.exe) | 双击安装，从桌面或开始菜单启动 |
+| 免安装版 | [Jupang-1.0.1-Windows-x64-Portable.zip](https://github.com/pjiaming/jupang/releases/download/v1.0.1/Jupang-1.0.1-Windows-x64-Portable.zip) | 完整解压到固定文件夹，运行 `Jupang.exe` |
 
 首次启动时，为连接起个名称，选择服务商，填写自己的 **API Key** 和 **模型 ID**。模型 ID 使用服务商提供的 API 模型名称；自定义服务还需填写 HTTPS 基础地址。模型调用费用由对应服务商收取。
 

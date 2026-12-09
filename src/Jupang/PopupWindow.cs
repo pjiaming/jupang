@@ -50,6 +50,7 @@ namespace Jupang
         public event Action<int> RegenerateRequested;
         public event Action StopRequested;
         internal event Action PinChanged;
+        internal event Action<long> Presented;
 
         private sealed class ReplyView
         {
@@ -231,6 +232,7 @@ namespace Jupang
             {
                 Dispatcher.BeginInvoke(new Action(() => { if (IsVisible && !NativeMethods.IsOurWindow(NativeMethods.GetForegroundWindow())) DismissIfUnpinned(); }));
             };
+            Closed += (s, e) => CompositionTarget.Rendering -= NotifyPresentation;
             Reset();
         }
 
@@ -304,9 +306,25 @@ namespace Jupang
             NativeMethods.StyleWindow(this, true);
             // Move the hidden HWND first so WPF uses the target monitor's DPI when shown.
             NativeMethods.SetWindowPos(new WindowInteropHelper(this).Handle, new IntPtr(-1), (int)snapshot.Release.X, (int)snapshot.Release.Y, 0, 0, 0x11);
+            CompositionTarget.Rendering -= NotifyPresentation;
+            CompositionTarget.Rendering += NotifyPresentation;
             Show();
             UpdateLayout();
             Place();
+        }
+        private void NotifyPresentation(object sender, EventArgs args)
+        {
+            CompositionTarget.Rendering -= NotifyPresentation;
+            var snapshot = selection;
+            // Run after this render, before the deferred model initialization.
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
+            {
+                if (snapshot == selection && IsVisible)
+                {
+                    var handler = Presented;
+                    if (handler != null) handler(snapshot.Gesture);
+                }
+            }));
         }
         internal void Render(Answer state)
         {
@@ -592,6 +610,7 @@ namespace Jupang
         }
         internal void Dismiss()
         {
+            CompositionTarget.Rendering -= NotifyPresentation;
             Hide();
             selection = null;
             Reset();

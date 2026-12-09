@@ -56,28 +56,7 @@ namespace Jupang
                 string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Jupang", "connections.xml");
                 connections = new ConnectionStore(new XmlConfigurationFile(path), new WindowsCredentialStore());
                 theme.SetPreference(connections.Configuration.ThemePreference);
-                client = new ModelClient();
                 translationTarget = connections.Configuration.TranslationTarget;
-                popup = new PopupWindow(translationTarget);
-                popup.ActionRequested += action => { currentAction = action; RunAction(false); };
-                popup.TranslationTargetRequested += target =>
-                {
-                    translationTarget = target;
-                    bool saveFailed = false;
-                    try { connections.SaveTranslationTarget(target); }
-                    catch (Exception error) when (error is IOException || error is UnauthorizedAccessException) { saveFailed = true; }
-                    popup.ShowLanguageSaveWarning(saveFailed);
-                    currentAction = TextAction.Translate;
-                    RunAction(false);
-                };
-                popup.RetryRequested += () => RunAction(true);
-                popup.QuestionSubmitted += ContinueExplanation;
-                popup.RegenerateRequested += RegenerateExplanation;
-                popup.StopRequested += () => { if (session != null) session.StopExplanation(); };
-                popup.SettingsRequested += () => OpenSettings(false, true);
-                popup.Dismissed += ClearSelection;
-                popup.IsVisibleChanged += (s, e) => PublishResidentState();
-                popup.PinChanged += PublishResidentState;
                 Resident.Received += ReceiveResidentCommand;
                 Resident.Start();
                 if (connections.MigrationWarning != null) MessageBox.Show(connections.MigrationWarning, "句旁", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -89,11 +68,36 @@ namespace Jupang
             }
         }
 
+        private void CreatePopup()
+        {
+            if (popup != null) return;
+            popup = new PopupWindow(translationTarget);
+            popup.ActionRequested += action => { currentAction = action; RunAction(false); };
+            popup.TranslationTargetRequested += target =>
+            {
+                translationTarget = target;
+                bool saveFailed = false;
+                try { connections.SaveTranslationTarget(target); }
+                catch (Exception error) when (error is IOException || error is UnauthorizedAccessException) { saveFailed = true; }
+                popup.ShowLanguageSaveWarning(saveFailed);
+                currentAction = TextAction.Translate;
+                RunAction(false);
+            };
+            popup.RetryRequested += () => RunAction(true);
+            popup.QuestionSubmitted += ContinueExplanation;
+            popup.RegenerateRequested += RegenerateExplanation;
+            popup.StopRequested += () => { if (session != null) session.StopExplanation(); };
+            popup.SettingsRequested += () => OpenSettings(false, true);
+            popup.Dismissed += ClearSelection;
+            popup.IsVisibleChanged += (s, e) => PublishResidentState();
+            popup.PinChanged += PublishResidentState;
+            popup.Presented += gesture => Resident.Send(ResidentEvent.Presented, unchecked((int)gesture));
+        }
         internal void ShowSettings() { OpenSettings(false); }
         private void PublishResidentState()
         {
             if (exiting) return;
-            int state = (popup.IsVisible ? 1 : 0) | (popup.IsPinned ? 2 : 0) | (settings != null && settings.IsVisible ? 4 : 0);
+            int state = (popup != null && popup.IsVisible ? 1 : 0) | (popup != null && popup.IsPinned ? 2 : 0) | (settings != null && settings.IsVisible ? 4 : 0);
             Resident.State(state);
         }
         private void ReceiveResidentCommand(ResidentCommand command, BinaryReader packet)
@@ -104,12 +108,18 @@ namespace Jupang
                     int action = packet.ReadInt32();
                     if (action < 0 || action > 1) throw new InvalidDataException();
                     var snapshot = ResidentUi.ReadSelection(packet);
-                    if (popup.IsPinned) break;
+                    if (popup != null && popup.IsPinned) break;
+                    CreatePopup();
                     ClearSelection(); selected = snapshot; currentAction = (TextAction)action;
-                    popup.ShowSelection(snapshot, (TextAction)action); RunAction(false);
+                    popup.ShowSelection(snapshot, (TextAction)action);
+                    popup.Render(new Answer { Action = currentAction, Target = translationTarget, Status = AnswerStatus.Waiting });
+                    Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
+                    {
+                        if (!exiting && selected == snapshot && currentAction == (TextAction)action) RunAction(false);
+                    }));
                     break;
                 case ResidentCommand.Settings: OpenSettings(packet.ReadInt32() != 0); break;
-                case ResidentCommand.Dismiss: popup.DismissIfUnpinned(); break;
+                case ResidentCommand.Dismiss: if (popup != null) popup.DismissIfUnpinned(); break;
                 case ResidentCommand.Theme:
                     int preference = packet.ReadInt32();
                     if (!Enum.IsDefined(typeof(ThemePreference), preference)) throw new InvalidDataException();
@@ -182,6 +192,7 @@ namespace Jupang
             }
             if (session == null)
             {
+                if (client == null) client = new ModelClient();
                 session = new SelectionSession(selected.Text, client);
                 session.Changed += QueueRender;
             }

@@ -81,9 +81,11 @@ public:
         while (PeekMessageW(&queued, window, WM_SELECTION, WM_SELECTION, PM_REMOVE)) delete reinterpret_cast<Selection*>(queued.lParam);
         while (PeekMessageW(&queued, window, WM_MOUSE_INPUT, WM_MOUSE_INPUT, PM_REMOVE)) delete reinterpret_cast<MouseInput*>(queued.lParam);
     }
-    void send(Packet packet) {
+    bool send(Packet packet) {
         KillTimer(window, 1);
-        if (!bridge->send(std::move(packet))) MessageBoxW(nullptr, L"界面未能启动，请确认 Jupang.exe 与 Jupang.Ui.exe 位于同一目录。", L"句旁", MB_OK | MB_ICONWARNING);
+        if (bridge->send(std::move(packet))) return true;
+        MessageBoxW(nullptr, L"界面未能启动，请确认 Jupang.exe 与 Jupang.Ui.exe 位于同一目录。", L"句旁", MB_OK | MB_ICONWARNING);
+        return false;
     }
     void showSettings() { Packet packet(Command::Settings); packet.add(0); send(std::move(packet)); }
     void showTray(POINT position) {
@@ -106,7 +108,7 @@ public:
     }
     void invoke(Action action) {
         Trace(action == Action::Copy ? "copy invoked" : "model invoked");
-        if (!toolbar->visible()) return;
+        if (!toolbar->visible() || toolbar->pending()) return;
         if (action == Action::Copy) {
             HWND source = toolbar->selection().source;
             if (WriteClipboard(window, toolbar->selection().text)) {
@@ -127,8 +129,9 @@ public:
         packet.add(double(value.start.x)); packet.add(double(value.start.y)); packet.add(double(value.release.x)); packet.add(double(value.release.y));
         for (auto rect : { value.anchor, value.exclusion }) { packet.add(rect.x); packet.add(rect.y); packet.add(rect.w); packet.add(rect.h); }
         packet.text(value.text);
+        toolbar->showPending(action);
         actionPending = true;
-        send(std::move(packet)); toolbar->hide();
+        if (!send(std::move(packet))) { toolbar->hide(); actionPending = false; }
     }
     void dismiss() {
         if (menu) menu->hide();
@@ -199,11 +202,12 @@ public:
                 if (!wparam) {
                     if (DWORD(lparam) != self->bridge->processId()) return 0;
                     self->bridge->collect(); self->uiState = 0; self->actionPending = false; KillTimer(window, 1); ReadPreferences(self->preferences);
+                    if (self->toolbar->pending()) self->toolbar->hide();
                 }
                 else if (wparam == UINT_PTR(UiEvent::State)) {
                     self->uiState = uint32_t(lparam); KillTimer(window, 1);
                     if (lparam & ResultVisible) self->actionPending = false;
-                    if (!lparam) SetTimer(window, 1, 5000, nullptr);
+                    if (!lparam && !self->actionPending) SetTimer(window, 1, 5000, nullptr);
                 }
                 else if (wparam == UINT_PTR(UiEvent::Configuration)) { ReadPreferences(self->preferences); self->toolbar->configure(self->preferences); }
                 else if (wparam == UINT_PTR(UiEvent::SaveFailed)) {
@@ -211,6 +215,11 @@ public:
                     MessageBoxW(nullptr, lparam == 2 ? L"系统取词接口初始化失败，请重新启动句旁。" : L"顺序未能保存，已恢复。请重试。", L"句旁", MB_OK | MB_ICONWARNING);
                 }
                 else if (wparam == UINT_PTR(UiEvent::ExitHost)) PostQuitMessage(0);
+                else if (wparam == UINT_PTR(UiEvent::Presented)) {
+                    if (self->toolbar->pending() && uint32_t(lparam) == uint32_t(self->toolbar->selection().generation)) {
+                        Trace("result card presented"); self->toolbar->hide();
+                    }
+                }
                 return 0;
             case WM_TIMER: if (wparam == 1) { KillTimer(window, 1); if (self->uiState.load() == 0 && self->bridge->processId()) self->bridge->retire(); } return 0;
             case WM_REOPEN: self->showSettings(); return 0;

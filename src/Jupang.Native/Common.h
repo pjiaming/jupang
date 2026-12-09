@@ -26,7 +26,7 @@ constexpr UINT WM_SELECTION = WM_APP + 1, WM_UI_EVENT = WM_APP + 2;
 constexpr UINT WM_REOPEN = WM_APP + 3, WM_RELOAD = WM_APP + 4;
 constexpr uint32_t ProtocolVersion = 1, MaxPacket = 32 * 1024 * 1024;
 enum class Command : uint32_t { Selection = 1, Settings = 2, Dismiss = 4, Theme, Order, Shutdown };
-enum class UiEvent : uint32_t { State = 1, Configuration, SaveFailed, ExitHost };
+enum class UiEvent : uint32_t { State = 1, Configuration, SaveFailed, ExitHost, Presented };
 enum State : uint32_t { ResultVisible = 1, Pinned = 2, SettingsVisible = 4 };
 enum class Action : int { Translate, Explain, Copy };
 struct Rect {

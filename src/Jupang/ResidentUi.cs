@@ -9,7 +9,7 @@ using System.Windows.Threading;
 namespace Jupang
 {
     internal enum ResidentCommand { Selection = 1, Settings = 2, Dismiss = 4, Theme, Order, Shutdown }
-    internal enum ResidentEvent { State = 1, Configuration, SaveFailed, ExitHost }
+    internal enum ResidentEvent { State = 1, Configuration, SaveFailed, ExitHost, Presented }
     internal sealed class ResidentUi : IDisposable
     {
         private const int Version = 1, MaxPacket = 32 * 1024 * 1024;

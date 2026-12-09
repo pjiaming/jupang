@@ -1,0 +1,32 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "Version.h"
+1 ICON "../Jupang/Assets/Jupang.ico"
+1 RT_MANIFEST "../Jupang/app.manifest"
+
+1 VERSIONINFO
+FILEVERSION JUPANG_VERSION
+PRODUCTVERSION JUPANG_VERSION
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404b0"
+    BEGIN
+      VALUE "FileDescription", "句旁"
+      VALUE "FileVersion", JUPANG_VERSION_TEXT
+      VALUE "InternalName", "Jupang"
+      VALUE "OriginalFilename", "Jupang.exe"
+      VALUE "ProductName", "句旁"
+      VALUE "ProductVersion", JUPANG_VERSION_TEXT
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0804, 1200
+  END
+END

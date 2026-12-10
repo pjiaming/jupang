@@ -42,6 +42,7 @@ namespace Jupang
         private TextAction currentAction;
         private TranslationTarget translationTarget;
         private int renderQueued;
+        private int settingsRequest;
         private bool exiting;
         internal ResidentUi Resident { get; set; }
 
@@ -61,7 +62,7 @@ namespace Jupang
                 Resident.Start();
                 if (connections.MigrationWarning != null) MessageBox.Show(connections.MigrationWarning, "句旁", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
-            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException || error is InvalidOperationException || error is ArgumentException || error is Win32Exception)
+            catch (Exception error) when (error is IOException || error is InvalidDataException || error is UnauthorizedAccessException || error is InvalidOperationException || error is ArgumentException || error is Win32Exception)
             {
                 MessageBox.Show("句旁未能启动。请检查本机连接配置、Windows 凭据管理器及桌面可访问性。现有配置保留在 %LOCALAPPDATA%\\Jupang。", "句旁", MessageBoxButton.OK, MessageBoxImage.Error);
                 Shutdown(1);
@@ -118,7 +119,13 @@ namespace Jupang
                         if (!exiting && selected == snapshot && currentAction == (TextAction)action) RunAction(false);
                     }));
                     break;
-                case ResidentCommand.Settings: OpenSettings(packet.ReadInt32() != 0); break;
+                case ResidentCommand.Settings:
+                    bool manage = packet.ReadInt32() != 0;
+                    int request = packet.BaseStream.Position < packet.BaseStream.Length ? packet.ReadInt32() : 0;
+                    OpenSettings(manage, false, request); break;
+                case ResidentCommand.CancelSettings:
+                    if (packet.ReadInt32() == settingsRequest && settings != null) settings.Close();
+                    break;
                 case ResidentCommand.Dismiss: if (popup != null) popup.DismissIfUnpinned(); break;
                 case ResidentCommand.Theme:
                     int preference = packet.ReadInt32();
@@ -135,18 +142,22 @@ namespace Jupang
             }
             PublishResidentState();
         }
-        private void OpenSettings(bool manage, bool editActive = false)
+        private void OpenSettings(bool manage, bool editActive = false, int request = 0)
         {
             if (exiting || connections == null) return;
+            settingsRequest = request;
             if (settings != null)
             {
                 if (settings.WindowState == WindowState.Minimized) settings.WindowState = WindowState.Normal;
                 if (editActive && connections.Configuration.Active != null) settings.EditConnection(connections.Configuration.Active.Id);
                 else settings.ShowPage(manage);
-                settings.Activate();
+                settings.PreparePresentation();
+                if (request == 0) settings.Activate();
                 return;
             }
             settings = new SettingsWindow(connections, manage);
+            var opened = settings;
+            settings.Presented += () => { if (settings == opened && settingsRequest != 0) Resident.Send(ResidentEvent.SettingsPresented, settingsRequest); };
             if (editActive && connections.Configuration.Active != null) settings.EditConnection(connections.Configuration.Active.Id);
             settings.ConnectionChanged += affectsActiveConnection =>
             {
@@ -155,8 +166,10 @@ namespace Jupang
                 if (selected != null) popup.ShowConfigurationNeeded(currentAction, connections.Configuration.Active != null, translationTarget);
             };
             settings.Closed += (s, e) => { settings = null; Resident.Send(ResidentEvent.Configuration); PublishResidentState(); };
+            settings.ShowActivated = request == 0;
+            settings.PreparePresentation();
             settings.Show();
-            settings.Activate();
+            if (request == 0) settings.Activate();
             PublishResidentState();
         }
         private void ChangeTheme(ThemePreference preference)

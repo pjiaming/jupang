@@ -2,6 +2,7 @@
 #include "Selection.h"
 #include "Toolbar.h"
 #include "TrayMenu.h"
+#include "SettingsLoading.h"
 #include <shellapi.h>
 #include <sddl.h>
 #include <gdiplus.h>
@@ -20,6 +21,8 @@ public:
     std::unique_ptr<SelectionEngine> selections;
     std::unique_ptr<Toolbar> toolbar;
     std::unique_ptr<TrayMenu> menu;
+    std::unique_ptr<SettingsLoading> settingsLoading;
+    int settingsRequest = 0;
     Preferences preferences;
     HHOOK mouseHook{}; HWINEVENTHOOK foregroundHook{};
     DWORD inputThread = 0;
@@ -38,9 +41,21 @@ public:
         window = CreateWindowExW(WS_EX_TOOLWINDOW, type.lpszClassName, L"句旁常驻", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, this);
         if (!window) return false;
         bridge = std::make_unique<UiBridge>(window);
+        settingsLoading = std::make_unique<SettingsLoading>(instance, [this] {
+            settingsLoading->hide();
+            if (bridge->running()) { Packet packet(Command::CancelSettings); packet.add(settingsRequest); send(std::move(packet)); }
+        });
         toolbar = std::make_unique<Toolbar>(instance, [this](Action action) { invoke(action); }, [this](const std::vector<Action>& order) {
-            std::copy(order.begin(), order.end(), preferences.order);
-            Packet packet(Command::Order); for (auto action : order) packet.add(int(action)); send(std::move(packet));
+            Trace("order requested");
+            Preferences next = preferences; std::copy(order.begin(), order.end(), next.order);
+            if (bridge->running()) {
+                std::copy(order.begin(), order.end(), preferences.order);
+                Packet packet(Command::Order); for (auto action : order) packet.add(int(action)); send(std::move(packet));
+            } else if (SavePreferences(next, false)) { preferences = next; Trace("order saved"); }
+            else {
+                ReadPreferences(preferences); toolbar->configure(preferences);
+                MessageBoxW(window,L"顺序未能保存，已恢复。请重试。",L"句旁",MB_OK|MB_ICONWARNING);
+            }
         });
         ReadPreferences(preferences);
         selections = std::make_unique<SelectionEngine>(window, generation, uiState);
@@ -87,7 +102,14 @@ public:
         MessageBoxW(nullptr, L"界面未能启动，请确认 Jupang.exe 与 Jupang.Ui.exe 位于同一目录。", L"句旁", MB_OK | MB_ICONWARNING);
         return false;
     }
-    void showSettings() { Packet packet(Command::Settings); packet.add(0); send(std::move(packet)); }
+    void showSettings(bool management = false) {
+        Trace("settings requested");
+        toolbar->hide();
+        bool loading = settingsLoading->visible() || !(uiState.load() & SettingsVisible) || !bridge->running();
+        if (loading) { ++settingsRequest; settingsLoading->show(management, preferences); }
+        Packet packet(Command::Settings); packet.add(management ? 1 : 0); packet.add(loading ? settingsRequest : 0);
+        if (!send(std::move(packet))) settingsLoading->hide();
+    }
     void showTray(POINT position) {
         if (menu && menu->visible()) { menu->hide(); return; }
         toolbar->hide(); ++generation; selections->cancel(); foreground = GetForegroundWindow();
@@ -96,14 +118,21 @@ public:
         auto action = menu->show(window, position, preferences);
         menu.reset();
         if (action == TrayAction::Connection || action == TrayAction::Management) {
-            Packet packet(Command::Settings); packet.add(action == TrayAction::Management ? 1 : 0); send(std::move(packet));
+            showSettings(action == TrayAction::Management);
         }
         else if (action == TrayAction::Startup) {
             if (!TrayMenu::SetStartup(!TrayMenu::StartupEnabled())) MessageBoxW(window,L"开机启动设置未能保存，请检查当前用户启动项的访问权限后重试。",L"句旁",MB_OK|MB_ICONWARNING);
         }
         else if (action == TrayAction::Exit) PostQuitMessage(0);
         else if (action == TrayAction::Light || action == TrayAction::Dark || action == TrayAction::System) {
-            Packet packet(Command::Theme); packet.add(action == TrayAction::Light ? 1 : action == TrayAction::Dark ? 2 : 0); send(std::move(packet));
+            Trace("theme requested");
+            int preference = action == TrayAction::Light ? 1 : action == TrayAction::Dark ? 2 : 0;
+            if (bridge->running()) { Packet packet(Command::Theme); packet.add(preference); send(std::move(packet)); }
+            else {
+                Preferences next = preferences; next.theme = preference;
+                if (SavePreferences(next, true)) { preferences = next; toolbar->configure(preferences); Trace("theme saved"); }
+                else MessageBoxW(window,L"主题未能保存，当前设置未更改。请检查本机配置目录后重试。",L"句旁",MB_OK|MB_ICONWARNING);
+            }
         }
     }
     void invoke(Action action) {
@@ -203,13 +232,14 @@ public:
                     if (DWORD(lparam) != self->bridge->processId()) return 0;
                     self->bridge->collect(); self->uiState = 0; self->actionPending = false; KillTimer(window, 1); ReadPreferences(self->preferences);
                     if (self->toolbar->pending()) self->toolbar->hide();
+                    self->settingsLoading->hide();
                 }
                 else if (wparam == UINT_PTR(UiEvent::State)) {
                     self->uiState = uint32_t(lparam); KillTimer(window, 1);
                     if (lparam & ResultVisible) self->actionPending = false;
-                    if (!lparam && !self->actionPending) SetTimer(window, 1, 5000, nullptr);
+                    if (!lparam && !self->actionPending && !self->settingsLoading->visible()) SetTimer(window, 1, 5000, nullptr);
                 }
-                else if (wparam == UINT_PTR(UiEvent::Configuration)) { ReadPreferences(self->preferences); self->toolbar->configure(self->preferences); }
+                else if (wparam == UINT_PTR(UiEvent::Configuration)) { ReadPreferences(self->preferences); self->toolbar->configure(self->preferences); self->settingsLoading->configure(self->preferences); }
                 else if (wparam == UINT_PTR(UiEvent::SaveFailed)) {
                     ReadPreferences(self->preferences); self->toolbar->configure(self->preferences);
                     MessageBoxW(nullptr, lparam == 2 ? L"系统取词接口初始化失败，请重新启动句旁。" : L"顺序未能保存，已恢复。请重试。", L"句旁", MB_OK | MB_ICONWARNING);
@@ -220,8 +250,28 @@ public:
                         Trace("result card presented"); self->toolbar->hide();
                     }
                 }
+                else if (wparam == UINT_PTR(UiEvent::SettingsPresented) && int(lparam) == self->settingsRequest && self->settingsLoading->visible()) {
+                    if (GetForegroundWindow() == self->settingsLoading->window()) {
+                        struct Target { DWORD process; HWND window; } target{self->bridge->processId(),nullptr};
+                        EnumWindows([](HWND candidate, LPARAM value) -> BOOL {
+                            auto target = reinterpret_cast<Target*>(value); wchar_t title[64]{};
+                            if (ProcessOf(candidate) == target->process && IsWindowVisible(candidate)) {
+                                GetWindowTextW(candidate,title,64);
+                                if (!wcscmp(title,L"句旁 · 模型连接")) { target->window=candidate; return FALSE; }
+                            }
+                            return TRUE;
+                        },reinterpret_cast<LPARAM>(&target));
+                        if (target.window) SetForegroundWindow(target.window);
+                    }
+                    Trace("settings presented"); self->settingsLoading->hide();
+                }
                 return 0;
-            case WM_TIMER: if (wparam == 1) { KillTimer(window, 1); if (self->uiState.load() == 0 && self->bridge->processId()) self->bridge->retire(); } return 0;
+            case WM_TIMER:
+                if (wparam == 1) {
+                    KillTimer(window, 1);
+                    if (self->uiState.load() == 0 && !self->actionPending && !self->toolbar->pending() && !self->settingsLoading->visible() && self->bridge->processId()) self->bridge->retire();
+                }
+                return 0;
             case WM_REOPEN: self->showSettings(); return 0;
             case WM_SETTINGCHANGE: case WM_THEMECHANGED: ReadPreferences(self->preferences); self->toolbar->configure(self->preferences); return 0;
             case WM_CLOSE: PostQuitMessage(0); return 0;

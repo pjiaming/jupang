@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 
 namespace Jupang
 {
@@ -40,8 +41,9 @@ namespace Jupang
         private readonly Dictionary<Provider, string> keys = new Dictionary<Provider, string>();
         private readonly Dictionary<string, FormDraft> formDrafts = new Dictionary<string, FormDraft>();
         private Provider current;
-        private bool loading;
+        private bool loading, initialFocus = true;
         public event Action<bool> ConnectionChanged;
+        internal event Action Presented;
 
         internal SettingsWindow(ConnectionStore store, bool manage = false)
         {
@@ -160,9 +162,31 @@ namespace Jupang
             LoadConnection(null);
             ShowPage(manage);
             SourceInitialized += (s, e) => NativeMethods.StyleWindow(this, false);
-            Loaded += (s, e) => { if (IsManagementVisible) pages[1].Focus(); else name.Focus(); };
+            Loaded += (s, e) => { if (IsActive) FocusInitialField(); };
+            Activated += (s, e) => { if (IsLoaded) FocusInitialField(); };
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) { Close(); e.Handled = true; } };
-            Closed += (s, e) => { password.Clear(); keys.Clear(); drafts.Clear(); formDrafts.Clear(); };
+            Closed += (s, e) => { CompositionTarget.Rendering -= NotifyPresentation; password.Clear(); keys.Clear(); drafts.Clear(); formDrafts.Clear(); };
+        }
+
+        private void FocusInitialField()
+        {
+            if (!initialFocus) return;
+            initialFocus = false;
+            if (IsManagementVisible) pages[1].Focus(); else name.Focus();
+        }
+
+        internal void PreparePresentation()
+        {
+            CompositionTarget.Rendering -= NotifyPresentation;
+            CompositionTarget.Rendering += NotifyPresentation;
+        }
+        private void NotifyPresentation(object sender, EventArgs args)
+        {
+            CompositionTarget.Rendering -= NotifyPresentation;
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
+            {
+                if (IsVisible && Presented != null) Presented();
+            }));
         }
 
         internal bool IsManagementVisible { get { return management.Visibility == Visibility.Visible; } }

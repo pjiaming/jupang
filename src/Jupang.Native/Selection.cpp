@@ -31,7 +31,10 @@ SelectionEngine::SelectionEngine(HWND window, std::atomic<uint64_t>& counter, st
     watcher = std::thread(&SelectionEngine::runWatches, this);
 }
 SelectionEngine::~SelectionEngine() {
-    stopping = true; changed.notify_all(); SetEvent(copySignal);
+    // Publish the stop flag under the same mutex as the wait predicates so
+    // shutdown cannot miss a worker just about to go to sleep.
+    { std::lock_guard<std::mutex> guard(lock); stopping = true; }
+    changed.notify_all(); SetEvent(copySignal);
     worker.join(); copier.join(); watcher.join();
     CloseHandle(copySignal);
 }
@@ -69,7 +72,12 @@ bool SelectionEngine::read(IUIAutomation* automation, IUIAutomationTreeWalker* w
     if (pointed && !same) candidates.push_back(pointed);
     std::wstring windowClass = WindowClass(gesture.source);
     bool terminal = windowClass == L"ConsoleWindowClass" || windowClass == L"CASCADIA_HOSTING_WINDOW_CLASS";
-    bool textControl = false, fallback = false, nativeText = false;
+    bool textControl = false, fallback = false, nativeText = false, unrelatedSelection = false;
+    if (pointed) {
+        CONTROLTYPEID type = 0;
+        if (SUCCEEDED(pointed->get_CachedControlType(&type)) && (type == UIA_ScrollBarControlTypeId ||
+            type == UIA_ThumbControlTypeId || type == UIA_SliderControlTypeId || type == UIA_TitleBarControlTypeId)) return true;
+    }
     std::vector<std::wstring> classes;
     for (const auto& candidate : candidates) {
         std::vector<Element> ancestry;
@@ -147,6 +155,10 @@ bool SelectionEngine::read(IUIAutomation* automation, IUIAutomationTreeWalker* w
             }
             if (!HasText(text)) continue;
             if (!editorRow.empty()) bounds = EditorSelection(bounds, editorRow, viewport, gesture.start, gesture.release, text);
+            if (!NearGesture(bounds, gesture.start, gesture.release, ScaleAt(gesture.release))) {
+                unrelatedSelection = true;
+                continue;
+            }
             if (!current(request)) return true;
             {
                 std::lock_guard<std::mutex> guard(request->geometry);
@@ -157,7 +169,7 @@ bool SelectionEngine::read(IUIAutomation* automation, IUIAutomationTreeWalker* w
             deliver(request); return true;
         }
     }
-    if (!fallback || request->attempted || request->copying || !current(request)) return false;
+    if (unrelatedSelection || !fallback || request->attempted || request->copying || !current(request)) return false;
     Shortcut shortcut = CopyShortcut(windowClass, classes, textControl);
     Trace(shortcut == Shortcut::Standard ? "compatibility route standard" : shortcut == Shortcut::Terminal ? "compatibility route terminal" : "no compatibility route");
     if (shortcut == Shortcut::None) return false;
@@ -214,7 +226,8 @@ void SelectionEngine::run() {
                     int due = 500;
                     for (int at : { 80, 140, 220, 340, 480 }) if (at > elapsed) { due = at; break; }
                     if (!request->attempted && !request->copying && request->copyAfter > elapsed) due = std::min(due, request->copyAfter);
-                    std::unique_lock<std::mutex> guard(lock); changed.wait_until(guard, gesture.released + std::chrono::milliseconds(due));
+                    std::unique_lock<std::mutex> guard(lock);
+                    if (current(request) && !request->delivered) changed.wait_until(guard, gesture.released + std::chrono::milliseconds(due));
                 }
                 { std::lock_guard<std::mutex> guard(lock); if (watchRequest == request) watchRequest.reset(); }
                 changed.notify_all();
@@ -232,19 +245,29 @@ void SelectionEngine::runCopies() {
         std::shared_ptr<Request> request;
         { std::lock_guard<std::mutex> guard(lock); request = copyRequest; copyRequest.reset(); }
         MSG message; while (PeekMessageW(&message, owner, 0, 0, PM_REMOVE)) { TranslateMessage(&message); DispatchMessageW(&message); }
-        if (!request || !owner || !current(request)) continue;
+        if (!request) continue;
+        if (!owner || !current(request) || request->delivered) {
+            { std::lock_guard<std::mutex> guard(lock); request->copying = false; }
+            changed.notify_all();
+            continue;
+        }
         bool attempted = false;
         Trace("compatibility copy started");
-        std::wstring text = ReadCompatibility(owner, request->value.source, request->shortcut, [&] { return current(request); }, attempted);
+        std::wstring text = ReadCompatibility(owner, request->value.source, request->shortcut, [&] { return !request->delivered && current(request); }, attempted);
         Trace(!text.empty() ? "compatibility copy captured text" : attempted ? "compatibility copy yielded no text" : "compatibility copy deferred");
-        request->attempted = attempted; request->copying = false;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            request->attempted = attempted;
+            request->copying = false;
+        }
         if (!text.empty() && current(request)) {
             { std::lock_guard<std::mutex> guard(request->geometry);
-              if (request->delivered) continue;
-              auto& gesture = request->value; gesture.text = std::move(text); gesture.compatibility = true;
-              auto bounds = EditorSelection({}, gesture.editorRow, gesture.viewport, gesture.start, gesture.release, gesture.text);
-              gesture.exclusion = gesture.editorRow.empty() ? Protect(bounds, gesture.start, gesture.release, ScaleAt(gesture.release)) : bounds;
-              gesture.anchor = gesture.exclusion; }
+              if (!request->delivered) {
+                  auto& gesture = request->value; gesture.text = std::move(text); gesture.compatibility = true;
+                  auto bounds = EditorSelection({}, gesture.editorRow, gesture.viewport, gesture.start, gesture.release, gesture.text);
+                  gesture.exclusion = gesture.editorRow.empty() ? Protect(bounds, gesture.start, gesture.release, ScaleAt(gesture.release)) : bounds;
+                  gesture.anchor = gesture.exclusion;
+              } }
             deliver(request);
         }
         changed.notify_all();

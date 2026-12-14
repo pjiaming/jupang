@@ -1,4 +1,4 @@
-﻿param([string]$OutputDirectory)
+﻿param([string]$OutputDirectory, [switch]$Verify)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $root = Split-Path -Parent $PSScriptRoot
@@ -22,11 +22,26 @@ if (!(Test-Path -LiteralPath $refs)) {
     }
 }
 $project = Join-Path $root 'src\Jupang\Jupang.csproj'
-& $msbuild $project /nologo /v:minimal /m /p:Configuration=Release "/p:FrameworkPathOverride=$refs" "/p:TargetFrameworkRootPath=$(Split-Path -Parent $refs)\" /p:BypassFrameworkInstallChecks=true "/p:WindowsMetadataPath=$metadata"
+# End directory arguments with '/' so the closing quote survives paths with spaces in Windows PowerShell.
+$buildOptions = @(
+    '/nologo', '/v:minimal', '/m', '/p:Configuration=Release',
+    "/p:FrameworkPathOverride=$refs", "/p:TargetFrameworkRootPath=$(Split-Path -Parent $refs)/",
+    '/p:BypassFrameworkInstallChecks=true', "/p:WindowsMetadataPath=$metadata"
+)
+& $msbuild $project @buildOptions
 if ($LASTEXITCODE -ne 0) { throw '构建失败。' }
+if ($Verify) {
+    # 单独编译测试入口，使用相同的源码与 WPF 资源，不改动发布文件。
+    $checks = Join-Path $root '.build\checks'
+    $targets = Join-Path $PSScriptRoot 'checks\Checks.targets'
+    & $msbuild $project @buildOptions "/p:CustomAfterMicrosoftCommonTargets=$targets" "/p:BaseIntermediateOutputPath=$checks\obj/" "/p:OutputPath=$checks" /p:StartupObject=Jupang.Checks /p:OutputType=Exe
+    if ($LASTEXITCODE -ne 0) { throw '离线检查构建失败。' }
+    & (Join-Path $checks 'Jupang.Ui.exe')
+    if ($LASTEXITCODE -ne 0) { throw '离线检查未通过。' }
+}
 $dist = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $root 'dist' }
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
-& (Join-Path $PSScriptRoot 'build-native.ps1')
+& (Join-Path $PSScriptRoot 'build-native.ps1') -Verify:$Verify
 Copy-Item -LiteralPath (Join-Path $root '.build\native\Jupang.exe') -Destination $dist
 Copy-Item -LiteralPath (Join-Path $root 'src\Jupang\bin\Release\Jupang.Ui.exe') -Destination (Join-Path $dist 'Jupang.Ui.exe')
 Copy-Item -LiteralPath (Join-Path $root 'src\Jupang\bin\Release\Jupang.Ui.exe.config') -Destination (Join-Path $dist 'Jupang.Ui.exe.config')

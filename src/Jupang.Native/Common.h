@@ -57,8 +57,9 @@ struct Selection {
 };
 double ScaleAt(POINT point);
 Rect WorkAt(POINT point);
-Rect Place(Rect anchor, POINT release, Rect work, double width, double height, double scale, Rect avoid);
+Rect Place(Rect anchor, POINT release, Rect work, double width, double height, double scale, Rect avoid, double preferredSpace = 0);
 Rect Protect(Rect bounds, POINT start, POINT release, double scale);
+bool NearGesture(Rect bounds, POINT start, POINT release, double scale);
 Rect EditorSelection(Rect bounds, Rect row, Rect viewport, POINT start, POINT release, const std::wstring& text);
 std::wstring ExeDirectory();
 std::wstring ConfigPath();
@@ -73,7 +74,9 @@ struct Preferences {
     Action order[3] = { Action::Translate, Action::Explain, Action::Copy };
     bool configured = false;
 };
-bool ReadPreferences(Preferences& prefs);
+int ToolbarSlot(double buttonLeft);
+bool MoveToolbarAction(Preferences& prefs, Action action, int slot);
+bool ReadPreferences(Preferences& prefs, const std::wstring& path = ConfigPath());
 bool SavePreferences(const Preferences& prefs, bool themeOnly, const std::wstring& path = ConfigPath());
 bool IsDark(int preference);
 bool HighContrast();

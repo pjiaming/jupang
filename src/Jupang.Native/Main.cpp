@@ -16,7 +16,7 @@ public:
     HWND window{};
     std::atomic<uint64_t> generation{ 0 };
     std::atomic<uint32_t> uiState{ 0 };
-    std::atomic<bool> stopping{ false };
+    std::atomic<bool> stopping{ false }, paused{ false };
     std::unique_ptr<UiBridge> bridge;
     std::unique_ptr<SelectionEngine> selections;
     std::unique_ptr<Toolbar> toolbar;
@@ -33,7 +33,13 @@ public:
     DWORD lastDownAt = 0;
     HWND foreground{};
     bool pressed = false, multiple = false, actionPending = false;
+    uint64_t copyGesture = 0;
+    DWORD copySequence = 0;
+    int copyAttempts = 0;
     static Host* active;
+    void setTrayTip() {
+        wcscpy_s(tray.szTip, paused ? L"句旁 · 已暂停划词，右键恢复" : L"句旁 · 划词翻译与解释");
+    }
     bool own(HWND candidate) const { DWORD id = ProcessOf(candidate); return id == GetCurrentProcessId() || (bridge && id && id == bridge->processId()); }
     bool start(HINSTANCE instance, bool startup) {
         WNDCLASSW type{}; type.lpfnWndProc = WindowProc; type.hInstance = instance; type.lpszClassName = L"JupangResident";
@@ -45,7 +51,7 @@ public:
             settingsLoading->hide();
             if (bridge->running()) { Packet packet(Command::CancelSettings); packet.add(settingsRequest); send(std::move(packet)); }
         });
-        toolbar = std::make_unique<Toolbar>(instance, [this](Action action) { invoke(action); }, [this](const std::vector<Action>& order) {
+        toolbar = std::make_unique<Toolbar>(instance, [this](Action action) { invoke(action); }, [this] { dismiss(); }, [this](const std::vector<Action>& order) {
             Trace("order requested");
             Preferences next = preferences; std::copy(order.begin(), order.end(), next.order);
             if (bridge->running()) {
@@ -74,7 +80,7 @@ public:
         if (!mouseHook || !foregroundHook) return false;
         tray.cbSize = sizeof(tray); tray.hWnd = window; tray.uID = 1; tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         tray.uCallbackMessage = WM_TRAY; tray.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
-        wcscpy_s(tray.szTip, L"句旁 · 划词翻译与解释");
+        setTrayTip();
         if (!Shell_NotifyIconW(NIM_ADD, &tray)) return false;
         tray.uVersion = NOTIFYICON_VERSION_4; Shell_NotifyIconW(NIM_SETVERSION, &tray);
         if (!preferences.configured && !startup) showSettings();
@@ -106,7 +112,7 @@ public:
         Trace("settings requested");
         toolbar->hide();
         bool loading = settingsLoading->visible() || !(uiState.load() & SettingsVisible) || !bridge->running();
-        if (loading) { ++settingsRequest; settingsLoading->show(management, preferences); }
+        if (loading) { ++settingsRequest; settingsLoading->show(preferences); }
         Packet packet(Command::Settings); packet.add(management ? 1 : 0); packet.add(loading ? settingsRequest : 0);
         if (!send(std::move(packet))) settingsLoading->hide();
     }
@@ -115,13 +121,22 @@ public:
         toolbar->hide(); ++generation; selections->cancel(); foreground = GetForegroundWindow();
         Trace("tray requested");
         menu = std::make_unique<TrayMenu>();
-        auto action = menu->show(window, position, preferences);
+        auto action = menu->show(window, position, preferences, paused);
         menu.reset();
         if (action == TrayAction::Connection || action == TrayAction::Management) {
             showSettings(action == TrayAction::Management);
         }
         else if (action == TrayAction::Startup) {
             if (!TrayMenu::SetStartup(!TrayMenu::StartupEnabled())) MessageBoxW(window,L"开机启动设置未能保存，请检查当前用户启动项的访问权限后重试。",L"句旁",MB_OK|MB_ICONWARNING);
+        }
+        else if (action == TrayAction::ToggleSelection) {
+            paused = !paused;
+            ++generation;
+            pressed = multiple = false;
+            lastDownAt = 0;
+            dismiss();
+            setTrayTip();
+            Shell_NotifyIconW(NIM_MODIFY, &tray);
         }
         else if (action == TrayAction::Exit) PostQuitMessage(0);
         else if (action == TrayAction::Light || action == TrayAction::Dark || action == TrayAction::System) {
@@ -135,21 +150,34 @@ public:
             }
         }
     }
+    void tryCopy() {
+        // Retry on the message loop, never dispatch nested input while holding
+        // a reference to a toolbar selection that might be replaced.
+        KillTimer(window, 2);
+        if (!copyAttempts || !toolbar->visible() || toolbar->pending() || toolbar->selection().generation != copyGesture) {
+            copyAttempts = 0;
+            return;
+        }
+        HWND source = toolbar->selection().source;
+        auto result = TryWriteClipboard(window, toolbar->selection().text, copySequence);
+        if (result == CopyResult::Busy && --copyAttempts && SetTimer(window, 2, 50, nullptr)) return;
+        copyAttempts = 0;
+        if (result != CopyResult::Success) { toolbar->copyError(); return; }
+        Trace("copy written");
+        // Restore only our own activation, never a different user app.
+        bool restoreFocus = own(GetForegroundWindow());
+        toolbar->hide(); ++generation; selections->cancel();
+        if (restoreFocus && IsWindow(source)) SetForegroundWindow(source);
+        Trace("copy dismissed");
+    }
     void invoke(Action action) {
         Trace(action == Action::Copy ? "copy invoked" : "model invoked");
         if (!toolbar->visible() || toolbar->pending()) return;
         if (action == Action::Copy) {
-            HWND source = toolbar->selection().source;
-            if (WriteClipboard(window, toolbar->selection().text)) {
-                Trace("copy written");
-                // The Win32 accessibility proxy can activate a button when invoking
-                // it. Restore only our own activation, never a different user app.
-                bool restoreFocus = own(GetForegroundWindow());
-                toolbar->hide(); ++generation; selections->cancel();
-                if (restoreFocus && IsWindow(source)) SetForegroundWindow(source);
-                Trace("copy dismissed");
-            }
-            else toolbar->copyError();
+            copyGesture = toolbar->selection().generation;
+            copySequence = GetClipboardSequenceNumber();
+            copyAttempts = 5;
+            tryCopy();
             return;
         }
         const auto& value = toolbar->selection();
@@ -157,7 +185,10 @@ public:
         packet.add(int64_t(reinterpret_cast<intptr_t>(value.source))); packet.add(value.generation);
         packet.add(double(value.start.x)); packet.add(double(value.start.y)); packet.add(double(value.release.x)); packet.add(double(value.release.y));
         for (auto rect : { value.anchor, value.exclusion }) { packet.add(rect.x); packet.add(rect.y); packet.add(rect.w); packet.add(rect.h); }
-        packet.text(value.text);
+        // More than 16,000 UTF-16 units always exceeds the 8,000-code-point
+        // limit. Keep the original for Copy, skip transferring it to WPF.
+        if (value.text.size() > 2 * 8000) packet.add(int32_t(-1));
+        else packet.text(value.text);
         toolbar->showPending(action);
         actionPending = true;
         if (!send(std::move(packet))) { toolbar->hide(); actionPending = false; }
@@ -175,6 +206,7 @@ public:
         foreground = candidate; ++generation; selections->cancel(); dismiss();
     }
     void mouse(const MouseInput& captured) {
+        if (paused) return;
         if (captured.message != WM_LBUTTONDOWN && captured.message != WM_LBUTTONUP) {
             pressed = false;
             if (!own(captured.target)) dismiss();
@@ -196,7 +228,7 @@ public:
         selections->queue(std::move(gesture));
     }
     static LRESULT CALLBACK MouseHook(int code, WPARAM message, LPARAM data) {
-        if (code >= 0 && active && !active->stopping && (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
+        if (code >= 0 && active && !active->stopping && !active->paused && (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
             message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN || message == WM_XBUTTONDOWN)) {
             auto mouse = reinterpret_cast<MSLLHOOKSTRUCT*>(data);
             if (message != WM_LBUTTONUP) ++active->generation;
@@ -218,7 +250,7 @@ public:
             case WM_FOREGROUND_INPUT: self->foregroundChanged(reinterpret_cast<HWND>(lparam)); return 0;
             case WM_SELECTION: {
                 std::unique_ptr<Selection> selection(reinterpret_cast<Selection*>(lparam));
-                if (selection->generation == self->generation && GetForegroundWindow() == selection->source && !(self->uiState.load() & Pinned)) self->toolbar->show(*selection, self->preferences);
+                if (!self->paused && selection->generation == self->generation && GetForegroundWindow() == selection->source && !(self->uiState.load() & Pinned)) self->toolbar->show(*selection, self->preferences);
                 return 0;
             }
             case WM_TRAY:
@@ -267,6 +299,7 @@ public:
                 }
                 return 0;
             case WM_TIMER:
+                if (wparam == 2) { self->tryCopy(); return 0; }
                 if (wparam == 1) {
                     KillTimer(window, 1);
                     if (self->uiState.load() == 0 && !self->actionPending && !self->toolbar->pending() && !self->settingsLoading->visible() && self->bridge->processId()) self->bridge->retire();

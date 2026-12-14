@@ -32,18 +32,46 @@ namespace Jupang
             block.SetResourceReference(TextBlock.ForegroundProperty, brush);
             return block;
         }
+        internal static FrameworkElement Loading(string accessibleName)
+        {
+            var indicator = new LoadingIndicator { Margin = new Thickness(0, 3, 0, 3), HorizontalAlignment = HorizontalAlignment.Left };
+            AutomationProperties.SetName(indicator, accessibleName);
+            return indicator;
+        }
+        internal static Grid HintBox(TextBox input, string hint, bool hideWhenFocused = false)
+        {
+            var grid = new Grid();
+            grid.Children.Add(input);
+            var label = Text(hint, 13, "Hint");
+            label.VerticalAlignment = VerticalAlignment.Center;
+            label.Margin = new Thickness(13, 0, 10, 0);
+            label.TextWrapping = TextWrapping.NoWrap;
+            label.TextTrimming = TextTrimming.CharacterEllipsis;
+            label.IsHitTestVisible = false;
+            grid.Children.Add(label);
+            void Refresh()
+            {
+                label.Visibility = input.Text.Length == 0 && !(hideWhenFocused && input.IsKeyboardFocusWithin)
+                    ? Visibility.Visible : Visibility.Collapsed;
+            }
+            input.TextChanged += (s, e) => Refresh();
+            if (hideWhenFocused) input.IsKeyboardFocusWithinChanged += (s, e) => Refresh();
+            Refresh();
+            return grid;
+        }
+        internal static StackPanel IconLabel(string icon, string label, double size = 16)
+        {
+            var content = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            content.Children.Add(Icon(icon, size));
+            content.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(5, 0, 0, 0) });
+            return content;
+        }
         internal static Button Button(string label, RoutedEventHandler click, string icon = null)
         {
             var button = new Button();
             AutomationProperties.SetName(button, label);
             if (icon == null) button.Content = label;
-            else
-            {
-                var content = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-                content.Children.Add(Icon(icon));
-                content.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) });
-                button.Content = content;
-            }
+            else button.Content = IconLabel(icon, label);
             button.Click += click;
             return button;
         }
@@ -52,7 +80,25 @@ namespace Jupang
             var button = Button(label, click);
             button.SetResourceReference(FrameworkElement.StyleProperty, "CloseButton");
             button.Content = Icon("close", 12);
+            button.ToolTip = label;
             return button;
+        }
+        internal static void LabelIcon(Button button, string label, string hint = null)
+        {
+            AutomationProperties.SetName(button, label);
+            button.ToolTip = hint ?? label;
+        }
+        internal static void ScrollPastComboBox(ComboBox combo, ScrollViewer viewer)
+        {
+            // A focused closed ComboBox otherwise changes the selection on wheel
+            // input, which can start another translation while reading.
+            combo.PreviewMouseWheel += (s, e) =>
+            {
+                if (combo.IsDropDownOpen) return;
+                e.Handled = true;
+                viewer.RaiseEvent(new System.Windows.Input.MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta)
+                    { RoutedEvent = UIElement.MouseWheelEvent });
+            };
         }
         internal static void CopyText(string text)
         {
@@ -67,20 +113,37 @@ namespace Jupang
                 : kind == "pin" ? "M8,3 L16,3 M9,3 L9,9 L6,13 L18,13 L15,9 L15,3 M12,13 L12,21"
                 : kind == "regenerate" ? "M4.25,10 A8,8 0 0 1 20,12 M17.5,9.5 L20,12 L22.5,9.5 M19.75,14 A8,8 0 0 1 4,12 M6.5,14.5 L4,12 L1.5,14.5"
                 : kind == "check" ? "M5,12 L10,17 L19,7"
+                : kind == "add" ? "M5,12 H19 M12,5 V19"
+                : kind == "search" ? "M17,10.5 A6.5,6.5 0 1 1 4,10.5 A6.5,6.5 0 1 1 17,10.5 M15,15 L20.5,20.5"
+                : kind == "edit" ? "M5,15 L16,4 Q17.5,2.5 19,4 L20,5 Q21.5,6.5 20,8 L9,19 L4,20 Z M14,6 L18,10 M13,20 H20"
+                : kind == "delete" ? "M4,6 H20 M9,6 V3.5 H15 V6 M6,6 L7,19 Q7,21 9,21 H15 Q17,21 17,19 L18,6 M10,10 V17 M14,10 V17"
+                : kind == "test" ? "M2,12 H7 L10,5 L14,19 L17,12 H22"
+                : kind == "down" ? "M6.5,9 L12,14.5 L17.5,9"
+                : kind == "right" ? "M4,12 H20 M14,6 L20,12 L14,18"
+                : kind == "latest" ? "M12,4 V16 M6,10 L12,16 L18,10 M5,20 H19"
                 : kind == "warning" ? "M12,4 L21,20 L3,20 Z M12,9 L12,13 M12,16 L12,16.5"
                 : kind == "connection" ? "M8,3 L8,7 M16,3 L16,7 M6,7 L18,7 L18,11 A6,6 0 0 1 6,11 Z M12,17 L12,21"
                 : kind == "models" ? "M4,4 L10,4 L10,10 L4,10 Z M14,4 L20,4 L20,10 L14,10 Z M4,14 L10,14 L10,20 L4,20 Z M14,14 L20,14 L20,20 L14,20 Z"
                 : kind == "theme" ? "M20.5,13.2 A8.5,8.5 0 1 1 10.8,3.5 A6.8,6.8 0 0 0 20.5,13.2 Z"
                 : kind == "startup" ? "M12,3 L12,12 M7,5.5 A8,8 0 1 0 17,5.5"
                 : kind == "exit" ? "M10,4 L5,4 L5,20 L10,20 M10,12 L21,12 M17,8 L21,12 L17,16"
+                : kind == "send" ? "M12,19 L12,5 M6.5,10.5 L12,5 L17.5,10.5"
+                : kind == "stop" ? "M7,7 L17,7 L17,17 L7,17 Z"
                 : "M6.5,6.5 L17.5,17.5 M17.5,6.5 L6.5,17.5";
-            bool padded = kind == "translate" || kind == "explain" || kind == "copy" || kind == "pin" || kind == "regenerate" || kind == "check" || kind == "warning"
-                || kind == "connection" || kind == "models" || kind == "theme" || kind == "startup" || kind == "exit";
+            bool padded = kind != "close";
             double scale = padded ? size / 24 : 1;
             var geometry = Geometry.Parse(path).Clone();
             if (padded) geometry.Transform = new ScaleTransform(scale, scale);
-            var element = new Path { Data = geometry, Width = size, Height = size, Stretch = padded ? Stretch.None : Stretch.Uniform, StrokeThickness = 1.6 * scale, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round, VerticalAlignment = VerticalAlignment.Center };
-            element.SetResourceReference(Shape.StrokeProperty, kind == "translate" || kind == "explain" ? "AccentInk" : "Muted");
+            var element = new Path { Data = geometry, Width = size, Height = size, Stretch = padded ? Stretch.None : Stretch.Uniform, StrokeThickness = padded ? 1.8 * scale : 1.45, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round, VerticalAlignment = VerticalAlignment.Center };
+            // Inherit the button's current foreground, including hover and
+            // high-contrast highlight colors, rather than baking ink into icons.
+            var ink = new System.Windows.Data.Binding
+            {
+                RelativeSource = System.Windows.Data.RelativeSource.Self,
+                Path = new PropertyPath(TextBlock.ForegroundProperty)
+            };
+            element.SetBinding(Shape.StrokeProperty, ink);
+            if (kind == "stop") element.SetBinding(Shape.FillProperty, ink);
             return element;
         }
         internal static Border Line(bool vertical = false)

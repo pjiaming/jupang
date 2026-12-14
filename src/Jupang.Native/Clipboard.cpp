@@ -220,12 +220,13 @@ std::wstring ReadCompatibility(HWND owner, HWND source, Shortcut shortcut, const
     if (!current() || ModifiersDown()) { Trace("compatibility copy cancelled after capture"); return {}; }
     if (GetClipboardSequenceNumber() != saved.sequence) { Trace("compatibility clipboard changed after capture"); return {}; }
     DWORD sourceId = ProcessOf(source);
+    if (!sourceId) return {};
     attempted = true;
     if (!SendCopy(shortcut)) return {};
     auto start = Clock::now(), settled = start;
     DWORD observed = saved.sequence, capturedSequence = 0, lastOwner = 0;
     int changes = 0;
-    bool external = false, captured = false, empty = false;
+    bool external = false, sourceWrote = false, empty = false;
     std::wstring text;
     while (Clock::now() - start < std::chrono::milliseconds(650)) {
         DWORD sequence = GetClipboardSequenceNumber();
@@ -235,35 +236,40 @@ std::wstring ReadCompatibility(HWND owner, HWND source, Shortcut shortcut, const
             lastOwner = clipboardId;
             if (clipboardId && clipboardId != sourceId) {
                 external = true;
-                if (captured) return current() ? text : L"";
+                if (sourceWrote) return current() ? text : L"";
                 Pause(owner, 3); continue;
             }
-            if ((!captured || capturedSequence != sequence) && OpenClipboard(owner)) {
+            if ((!sourceWrote || capturedSequence != sequence) && OpenClipboard(owner)) {
                 if (ProcessOf(GetClipboardOwner()) == sourceId && GetClipboardSequenceNumber() != saved.sequence) {
                     text = ReadUnicode(); empty = shortcut != Shortcut::Terminal && EmptyEditorSelection();
                     if (empty || !HasText(text)) text.clear();
-                    capturedSequence = GetClipboardSequenceNumber(); captured = !text.empty() || empty;
+                    // Whitespace, non-text or oversized selections still replaced the
+                    // user's clipboard. Restore the snapshot even without a toolbar.
+                    capturedSequence = GetClipboardSequenceNumber(); sourceWrote = true;
                 }
                 CloseClipboard();
             }
-            if (captured && capturedSequence == sequence && Clock::now() - settled >= std::chrono::milliseconds(45)) {
+            if (sourceWrote && capturedSequence == sequence && Clock::now() - settled >= std::chrono::milliseconds(45)) {
                 if (!external && !saved.restore(owner, sourceId, capturedSequence)) { Pause(owner, 3); continue; }
                 return current() ? text : L"";
             }
         }
         Pause(owner, 3);
     }
-    if (!external && captured) saved.restore(owner, sourceId, capturedSequence);
+    if (!external && sourceWrote) saved.restore(owner, sourceId, capturedSequence);
     Trace(("compatibility copy timeout: source=" + std::to_string(sourceId) + "; lastOwner=" + std::to_string(lastOwner) +
-        "; changes=" + std::to_string(changes) + "; external=" + std::to_string(external) + "; captured=" + std::to_string(captured) +
+        "; changes=" + std::to_string(changes) + "; external=" + std::to_string(external) + "; sourceWrote=" + std::to_string(sourceWrote) +
         "; emptyEditor=" + std::to_string(empty)).c_str());
     return current() ? text : L"";
 }
-bool WriteClipboard(HWND owner, const std::wstring& text) {
+CopyResult TryWriteClipboard(HWND owner, const std::wstring& text, DWORD expectedSequence) {
     Trace("clipboard write begin");
-    bool opened = false;
-    for (int i = 0; i < 5 && !(opened = OpenClipboard(owner)); ++i) Pause(owner, 50);
-    if (!opened) return false;
+    if (text.empty()) return CopyResult::Failed;
+    if (!OpenClipboard(owner)) return CopyResult::Busy;
+    if (GetClipboardSequenceNumber() != expectedSequence) {
+        CloseClipboard();
+        return CopyResult::Failed;
+    }
     Trace("clipboard opened");
     HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
     bool success = false;
@@ -277,6 +283,6 @@ bool WriteClipboard(HWND owner, const std::wstring& text) {
         }
         if (!success) GlobalFree(memory);
     }
-    CloseClipboard(); return success;
+    CloseClipboard(); return success ? CopyResult::Success : CopyResult::Failed;
 }
 }

@@ -8,6 +8,18 @@
 #include <cwctype>
 
 namespace Jupang {
+int ToolbarSlot(double buttonLeft) {
+    return std::clamp(int(std::round((buttonLeft - 4) / 59.)), 0, 2);
+}
+bool MoveToolbarAction(Preferences& prefs, Action action, int slot) {
+    auto first = prefs.order;
+    auto found = std::find(first, first + 3, action);
+    if (slot < 0 || slot > 2 || found == first + 3 || found == first + slot) return false;
+    auto target = first + slot;
+    if (found < target) std::rotate(found, found + 1, target + 1);
+    else std::rotate(target, found, found + 1);
+    return true;
+}
 double ScaleAt(POINT point) {
     UINT x = 96, y = 96;
     GetDpiForMonitor(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &x, &y);
@@ -18,7 +30,7 @@ Rect WorkAt(POINT point) {
     GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &info);
     return { double(info.rcWork.left), double(info.rcWork.top), double(info.rcWork.right - info.rcWork.left), double(info.rcWork.bottom - info.rcWork.top) };
 }
-Rect Place(Rect anchor, POINT release, Rect work, double width, double height, double scale, Rect avoid) {
+Rect Place(Rect anchor, POINT release, Rect work, double width, double height, double scale, Rect avoid, double preferredSpace) {
     double gap = 8 * scale;
     width = std::min(width * scale, work.w); height = std::min(height * scale, work.h);
     double top = anchor.empty() ? release.y : anchor.y, bottom = anchor.empty() ? release.y : anchor.bottom();
@@ -26,7 +38,8 @@ Rect Place(Rect anchor, POINT release, Rect work, double width, double height, d
     if (!avoid.empty()) { top = std::min(top, avoid.y); bottom = std::max(bottom, avoid.bottom()); }
     double left = !anchor.empty() ? anchor.x : !avoid.empty() ? avoid.x : release.x;
     Rect result{ std::clamp(left, work.x, work.right() - width), bottom + gap, width, height };
-    if (result.bottom() > work.bottom()) result.y = top - gap - height;
+    double upper = top - gap - work.y, lower = work.bottom() - result.y;
+    if (lower < height || (lower < preferredSpace * scale && upper > lower && upper >= height)) result.y = top - gap - height;
     result.y = std::clamp(result.y, work.y, work.bottom() - height);
     if (avoid.overlaps(result)) {
         if (avoid.right() + gap + width <= work.right()) result.x = avoid.right() + gap;
@@ -39,6 +52,15 @@ Rect Protect(Rect bounds, POINT start, POINT release, double scale) {
     if (!bounds.empty() && first >= bounds.y - 2 * scale && last <= bounds.bottom() + 2 * scale) return bounds;
     Rect gesture{ double(std::min(start.x, release.x)), first - 18 * scale, double(std::abs(start.x - release.x) + 1), last - first + 36 * scale };
     gesture.unite(bounds); return gesture;
+}
+bool NearGesture(Rect bounds, POINT start, POINT release, double scale) {
+    // Some applications retain the previous text selection while the user
+    // drags a splitter, a scrollbar or the window itself.
+    if (bounds.empty()) return true;
+    const double margin = 14 * scale;
+    Rect gesture{ std::min(start.x, release.x) - margin, std::min(start.y, release.y) - margin,
+        std::abs(start.x - release.x) + 2 * margin, std::abs(start.y - release.y) + 2 * margin };
+    return bounds.overlaps(gesture);
 }
 Rect EditorSelection(Rect bounds, Rect row, Rect viewport, POINT start, POINT release, const std::wstring& text) {
     if (row.empty()) return bounds;
@@ -105,8 +127,7 @@ bool ApplyMaterial(HWND window, bool dark, bool glass) {
     DwmExtendFrameIntoClientArea(window, &margins);
     return backdrop == 3;
 }
-bool ReadPreferences(Preferences& prefs) {
-    auto path = ConfigPath();
+bool ReadPreferences(Preferences& prefs, const std::wstring& path) {
     if (path.empty()) return false;
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) { prefs = {}; return true; }
     ComPtr<IStream> stream;

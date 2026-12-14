@@ -10,7 +10,14 @@ namespace Jupang
 {
     internal enum ResidentCommand { Selection = 1, Settings = 2, Dismiss = 4, Theme, Order, Shutdown, CancelSettings }
     internal enum ResidentEvent { State = 1, Configuration, SaveFailed, ExitHost, Presented, SettingsPresented }
-    internal sealed class ResidentUi : IDisposable
+    internal interface IResidentUi
+    {
+        event Action<ResidentCommand, BinaryReader> Received;
+        void Start();
+        void Send(ResidentEvent kind, int value = 0);
+    }
+
+    internal sealed class ResidentUi : IResidentUi, IDisposable
     {
         private const int Version = 1, MaxPacket = 32 * 1024 * 1024;
         private readonly AnonymousPipeClientStream input, output;
@@ -19,7 +26,7 @@ namespace Jupang
         private readonly Dispatcher dispatcher;
         private readonly object gate = new object();
         private volatile bool disposed;
-        internal event Action<ResidentCommand, BinaryReader> Received;
+        public event Action<ResidentCommand, BinaryReader> Received;
         internal ResidentUi(string parentId, string readHandle, string writeHandle, Dispatcher dispatcher)
         {
             this.dispatcher = dispatcher;
@@ -29,7 +36,7 @@ namespace Jupang
             events = new BinaryWriter(output);
         }
         internal uint ParentId { get { return (uint)parent.Id; } }
-        internal void Start()
+        public void Start()
         {
             var reader = new Thread(() =>
             {
@@ -66,7 +73,7 @@ namespace Jupang
             }) { IsBackground = true, Name = "Jupang resident commands" };
             reader.Start();
         }
-        internal void Send(ResidentEvent kind, int value = 0)
+        public void Send(ResidentEvent kind, int value = 0)
         {
             lock (gate)
             {
@@ -75,16 +82,13 @@ namespace Jupang
                 catch (IOException) { dispatcher.BeginInvoke(new Action(() => Application.Current.Shutdown())); }
             }
         }
-        internal void State(int value)
-        {
-            Send(ResidentEvent.State, value);
-        }
         internal static SelectionSnapshot ReadSelection(BinaryReader packet)
         {
             var selection = new SelectionSnapshot { SourceWindow = new IntPtr(packet.ReadInt64()), Gesture = packet.ReadInt64() };
             selection.Start = ReadPoint(packet); selection.Release = ReadPoint(packet);
             selection.Anchor = ReadRect(packet); selection.Exclusion = ReadRect(packet);
             int characters = packet.ReadInt32();
+            if (characters == -1) return selection; // Oversized selection, no text in the packet.
             if (characters < 0 || characters > (packet.BaseStream.Length - packet.BaseStream.Position) / 2) throw new InvalidDataException();
             byte[] text = packet.ReadBytes(checked(characters * 2));
             selection.Text = System.Text.Encoding.Unicode.GetString(text);

@@ -11,6 +11,14 @@ namespace Jupang
     public enum ThemePreference { System, Light, Dark }
     public enum ToolbarAction { Translate, Explain, Copy }
 
+    internal enum ConnectionField { Name, Address, Model, Key }
+
+    internal sealed class ConnectionInputException : ArgumentException
+    {
+        internal ConnectionField Field { get; }
+        internal ConnectionInputException(ConnectionField field, string message) : base(message) { Field = field; }
+    }
+
     internal static class ToolbarLayout
     {
         internal static ToolbarAction[] DefaultOrder { get { return new[] { ToolbarAction.Translate, ToolbarAction.Explain, ToolbarAction.Copy }; } }
@@ -49,7 +57,7 @@ namespace Jupang
                 uri.Scheme != Uri.UriSchemeHttps || string.IsNullOrEmpty(uri.Host) ||
                 !string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Query) ||
                 !string.IsNullOrEmpty(uri.Fragment))
-                throw new ArgumentException("API 地址须为 HTTPS，且不能包含账号、查询串或片段。");
+                throw new ConnectionInputException(ConnectionField.Address, "请填写 HTTPS 地址，去掉账号、查询参数和片段。");
             return uri.AbsoluteUri.TrimEnd('/');
         }
 
@@ -58,15 +66,17 @@ namespace Jupang
             if (!Enum.IsDefined(typeof(Provider), Provider)) throw new ArgumentException("请选择服务商。");
             BaseAddress = NormalizeAddress(Provider == Provider.Custom ? BaseAddress : DefaultAddress(Provider));
             Model = (Model ?? "").Trim();
+            if (Provider == Provider.Gemini && Model.StartsWith("models/", StringComparison.Ordinal))
+                Model = Model.Substring("models/".Length).Trim();
             if (Model.Length == 0 || Model.Length > 256 || Model.Any(char.IsControl))
-                throw new ArgumentException("请填写服务商提供的模型 ID（不超过 256 个字符）。");
+                throw new ConnectionInputException(ConnectionField.Model, "请填写服务商提供的模型 ID，最多 256 个字符。");
         }
 
         internal void ValidateName()
         {
             Name = (Name ?? "").Trim();
             if (Name.Length == 0 || Name.Length > 80 || Name.Any(char.IsControl))
-                throw new ArgumentException("请填写连接名称（不超过 80 个字符）。");
+                throw new ConnectionInputException(ConnectionField.Name, "请填写连接名称，最多 80 个字符。");
         }
 
         internal static string ProviderLabel(Provider provider)
@@ -87,18 +97,28 @@ namespace Jupang
     [XmlRoot("JupangConnections")]
     public sealed class ConnectionConfiguration
     {
+        internal const int DefaultReadingSize = 14, MinReadingSize = 12, MaxReadingSize = 24;
+        private int readingSize = DefaultReadingSize;
         [XmlAttribute] public int Version { get; set; } = 2;
         [XmlAttribute] public string CurrentConnectionId { get; set; }
         [XmlAttribute("CurrentProvider")] public Provider LegacyCurrentProvider { get; set; }
         public bool ShouldSerializeLegacyCurrentProvider() { return false; }
         [XmlAttribute] public TranslationTarget TranslationTarget { get; set; }
         [XmlAttribute] public ThemePreference ThemePreference { get; set; }
+        [XmlAttribute, System.ComponentModel.DefaultValue(DefaultReadingSize)]
+        public int ReadingSize
+        {
+            get { return readingSize; }
+            set { readingSize = Math.Max(MinReadingSize, Math.Min(value, MaxReadingSize)); }
+        }
         [XmlArray("ToolbarOrder"), XmlArrayItem("Action")] public ToolbarAction[] ToolbarOrder { get; set; } = ToolbarLayout.DefaultOrder;
         [XmlElement("Connection")] public List<Connection> Connections { get; set; } = new List<Connection>();
         public Connection Active { get { return Connections.FirstOrDefault(c => c.Id == CurrentConnectionId && !string.IsNullOrEmpty(c.Id)); } }
         public ConnectionConfiguration Clone()
         {
-            return new ConnectionConfiguration { Version = Version, CurrentConnectionId = CurrentConnectionId, LegacyCurrentProvider = LegacyCurrentProvider, TranslationTarget = TranslationTarget, ThemePreference = ThemePreference, ToolbarOrder = (ToolbarAction[])ToolbarOrder.Clone(), Connections = Connections.Select(c => c.Clone()).ToList() };
+            return new ConnectionConfiguration { Version = Version, CurrentConnectionId = CurrentConnectionId,
+                LegacyCurrentProvider = LegacyCurrentProvider, TranslationTarget = TranslationTarget, ThemePreference = ThemePreference,
+                ReadingSize = ReadingSize, ToolbarOrder = (ToolbarAction[])ToolbarOrder.Clone(), Connections = Connections.Select(c => c.Clone()).ToList() };
         }
     }
 
@@ -242,18 +262,18 @@ namespace Jupang
         public string Save(Connection draft, string password)
         {
             var connection = draft.Clone();
-            connection.Validate();
             connection.ValidateName();
             if (Configuration.Connections.Any(c => c.Id != connection.Id && string.Equals(c.Name, connection.Name, StringComparison.OrdinalIgnoreCase)))
-                throw new ArgumentException("这个名称已存在，请换一个名称。");
+                throw new ConnectionInputException(ConnectionField.Name, "已有同名连接，请换一个名称。");
+            connection.Validate();
+            password = NormalizeKey(password);
             var oldConnection = Configuration.Connections.FirstOrDefault(c => c.Id == connection.Id);
             if (string.IsNullOrEmpty(connection.Id)) connection.Id = Guid.NewGuid().ToString("N");
             else if (oldConnection == null) throw new ArgumentException("此模型连接已不存在，请重新新增。");
             string target = connection.CredentialTarget;
             string previousKey = credentials.Read(target);
-            if (string.IsNullOrWhiteSpace(password) && previousKey == null) throw new ArgumentException("请填写此地址的 API Key。");
-            if (!string.IsNullOrEmpty(password) && (password.Length > 2048 || password.Any(char.IsControl)))
-                throw new ArgumentException("API Key 格式无效，请检查是否含换行。");
+            if (string.IsNullOrWhiteSpace(password) && previousKey == null)
+                throw new ConnectionInputException(ConnectionField.Key, "请填写此地址的 API Key。");
             var next = Configuration.Clone();
             next.Connections.RemoveAll(c => c.Id == connection.Id);
             next.Connections.Add(connection);
@@ -326,6 +346,15 @@ namespace Jupang
             Configuration = next;
         }
 
+        internal void SaveReadingSize(int size)
+        {
+            if (size == Configuration.ReadingSize) return;
+            var next = Configuration.Clone();
+            next.ReadingSize = size;
+            file.Save(next);
+            Configuration = next;
+        }
+
         public void SaveToolbarOrder(ToolbarAction[] order)
         {
             if (!ToolbarLayout.IsValid(order)) throw new ArgumentException("浮条须包含翻译、解释和复制，且各出现一次。", "order");
@@ -336,6 +365,27 @@ namespace Jupang
         }
 
         public string ReadActiveKey() { return Configuration.Active == null ? null : credentials.Read(Configuration.Active.CredentialTarget); }
+        internal string ReadKey(Connection connection, string password)
+        {
+            password = NormalizeKey(password);
+            if (!string.IsNullOrWhiteSpace(password)) return password;
+            var saved = Configuration.Connections.FirstOrDefault(c => c.Id == connection.Id);
+            if (saved != null && saved.CredentialTarget == connection.CredentialTarget)
+            {
+                string key = credentials.Read(saved.CredentialTarget);
+                if (!string.IsNullOrWhiteSpace(key)) return key;
+            }
+            throw new ConnectionInputException(ConnectionField.Key, "请填写此地址的 API Key。");
+        }
+        private static string NormalizeKey(string password)
+        {
+            string value = (password ?? "").Trim();
+            // CRED_MAX_CREDENTIAL_BLOB_SIZE is 2,560 bytes. We persist UTF-16.
+            if (value.Length > 1280) throw new ConnectionInputException(ConnectionField.Key, "API Key 超过 Windows 凭据长度上限，请检查粘贴的内容。");
+            if (value.Any(char.IsWhiteSpace) || value.Any(char.IsControl))
+                throw new ConnectionInputException(ConnectionField.Key, "API Key 中含有空格或换行，请检查粘贴的内容。");
+            return value;
+        }
         public bool HasKey(Connection connection)
         {
             if (string.IsNullOrEmpty(connection.Id) || string.IsNullOrWhiteSpace(connection.BaseAddress)) return false;

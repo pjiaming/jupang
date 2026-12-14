@@ -19,6 +19,7 @@ namespace Jupang
         [StructLayout(LayoutKind.Sequential)] internal struct Rect
         {
             public int Left, Top, Right, Bottom;
+            public System.Windows.Point Center { get { return new System.Windows.Point((Left + Right) / 2.0, (Top + Bottom) / 2.0); } }
             public System.Windows.Rect ToRect() { return new System.Windows.Rect(Left, Top, Math.Max(0, Right - Left), Math.Max(0, Bottom - Top)); }
         }
         [StructLayout(LayoutKind.Sequential)] private struct MonitorInfo { public int Size; public Rect Monitor, Work; public uint Flags; }

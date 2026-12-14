@@ -49,6 +49,21 @@ namespace Jupang
         public ModelClient() : this(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }) { }
         internal ModelClient(HttpMessageHandler handler) { http = new HttpClient(handler) { Timeout = System.Threading.Timeout.InfiniteTimeSpan }; }
 
+        internal async Task TestConnectionAsync(Connection connection, string key, CancellationToken cancellation)
+        {
+            using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
+            {
+                timeout.CancelAfter(TimeSpan.FromSeconds(30));
+                try
+                {
+                    await StreamAsync(connection, key, "Hello.", TextAction.Translate, text => Task.CompletedTask,
+                        timeout.Token, TranslationTarget.SimplifiedChinese).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+                { throw new ModelException("测试连接超时，请检查网络或稍后重试。"); }
+            }
+        }
+
         private static Dictionary<string, object> Obj(params object[] pairs)
         {
             var value = new Dictionary<string, object>();
@@ -71,8 +86,9 @@ namespace Jupang
             }
             else if (action == TextAction.Explain)
             {
-                instruction += "这是首次解释，目的是让用户快速看懂选区。先用一句话直说核心意思，通常用1～3句、120个汉字以内说清，简单词句更短。"
-                    + "只补充理解所必需的一两点，不逐词拆解、不罗列无关词义、不主动举例或延伸背景。不要开场白、分层总结或邀请继续提问。"
+                instruction += "这是首次解释，面向没有相关背景的普通读者，目的是让人快速看懂选区。先用一句大白话直说核心意思，通常用1～3句、120个汉字以内说清，简单词句更短。"
+                    + "使用日常词语和短句，不堆砌术语；必须使用的术语或缩写，要顺带说明它是什么意思。抽象内容仅在确有帮助时补一个简短、贴近日常的例子或类比，不展开成教程。"
+                    + "只补充理解所必需的一两点，不逐词拆解、不罗列无关词义或延伸背景。语气自然平等，不说教。不要开场白、分层总结或邀请继续提问。"
                     + "确有歧义时简短说明；复杂材料可为准确性适度放宽长度，不为凑字数删掉关键含义。";
             }
             if (connection.Provider == Provider.Anthropic)
@@ -116,54 +132,12 @@ namespace Jupang
                     {
                         if (!response.IsSuccessStatusCode) throw StatusError(response.StatusCode);
                         using (var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                        using (timeout.Token.Register(() => stream.Dispose()))
                         using (var reader = new StreamReader(stream, Encoding.UTF8, true, 4096, false))
+                        using (timeout.Token.Register(() => stream.Dispose()))
                         {
                             var type = response.Content.Headers.ContentType;
-                            bool sse = type != null && type.MediaType.Equals("text/event-stream", StringComparison.OrdinalIgnoreCase);
-                            var parser = new ResponseParser(connection.Provider);
-                            if (sse)
-                            {
-                                var data = new StringBuilder();
-                                while (true)
-                                {
-                                    timeout.Token.ThrowIfCancellationRequested();
-                                    string line = await ReadLineAsync(reader, timeout.Token).ConfigureAwait(false);
-                                    if (line == null || line.Length == 0)
-                                    {
-                                        if (data.Length > 0)
-                                        {
-                                            string chunk = parser.Parse(data.ToString().TrimEnd('\n'), true);
-                                            if (chunk.Length > 0) await onText(chunk).ConfigureAwait(false);
-                                            if (parser.FinishError != null) throw new ModelException(parser.FinishError);
-                                            data.Clear();
-                                        }
-                                        if (line == null || parser.Completed) break;
-                                    }
-                                    else if (line.StartsWith("data:", StringComparison.Ordinal))
-                                    {
-                                        string payload = line.Substring(5);
-                                        if (payload.StartsWith(" ", StringComparison.Ordinal)) payload = payload.Substring(1);
-                                        data.Append(payload).Append('\n');
-                                        if (data.Length > 1024 * 1024) throw new ModelException("服务返回的数据过大，请缩短选区后重试。");
-                                    }
-                                }
-                                if (!parser.Completed) throw new ModelException("连接提前结束，结果未完整接收。请重试。");
-                            }
-                            else
-                            {
-                                var data = new StringBuilder();
-                                string line;
-                                while ((line = await ReadLineAsync(reader, timeout.Token).ConfigureAwait(false)) != null)
-                                {
-                                    data.AppendLine(line);
-                                    if (data.Length > 1024 * 1024) throw new ModelException("服务返回的数据过大，请缩短选区后重试。");
-                                }
-                                string text = parser.Parse(data.ToString(), false);
-                                if (text.Length > 0) await onText(text).ConfigureAwait(false);
-                                if (parser.FinishError != null) throw new ModelException(parser.FinishError);
-                            }
-                            if (!parser.HasText) throw new ModelException("模型没有返回可见正文，请检查模型是否支持文本回答。", true);
+                            bool sse = type != null && string.Equals(type.MediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase);
+                            await ReadResponseAsync(reader, sse, new ResponseParser(connection.Provider), onText, timeout.Token).ConfigureAwait(false);
                         }
                     }
                 }
@@ -182,8 +156,58 @@ namespace Jupang
                     cancellation.ThrowIfCancellationRequested();
                     throw new ModelException("等待响应超时，请重试。");
                 }
-                catch (HttpRequestException) { throw new ModelException("无法连接服务，请检查网络与 API 地址后重试。"); }
+                catch (HttpRequestException)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    throw new ModelException("无法连接服务，请检查网络与 API 地址后重试。");
+                }
+                catch (FormatException) { throw new ModelException("连接信息格式无效，请检查 API 地址与 Key。", true); }
             }
+        }
+
+        private static async Task ReadResponseAsync(StreamReader reader, bool events, ResponseParser parser,
+            Func<string, Task> onText, CancellationToken token)
+        {
+            var data = new StringBuilder();
+            bool first = true;
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                string line = await ReadLineAsync(reader, token).ConfigureAwait(false);
+                if (first && line != null)
+                {
+                    // Compatible services sometimes label SSE as JSON, or return
+                    // one JSON document even when streaming was requested.
+                    line = line.TrimStart();
+                    if (line.Length == 0) continue;
+                    if (line[0] == '{' || line[0] == '[') events = false;
+                    else if (line[0] == ':' || line.StartsWith("data:", StringComparison.Ordinal) ||
+                        line.StartsWith("event:", StringComparison.Ordinal) || line.StartsWith("id:", StringComparison.Ordinal)) events = true;
+                    first = false;
+                }
+                if (line == null || (events && line.Length == 0))
+                {
+                    if (data.Length > 0)
+                    {
+                        string chunk = parser.Parse(data.ToString().Trim(), events);
+                        if (chunk.Length > 0) await onText(chunk).ConfigureAwait(false);
+                        if (parser.FinishError != null) throw new ModelException(parser.FinishError);
+                        data.Clear();
+                    }
+                    if (line == null || parser.Completed) break;
+                    continue;
+                }
+                if (events)
+                {
+                    if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                    line = line.Substring(line.StartsWith("data: ", StringComparison.Ordinal) ? 6 : 5);
+                    if (line.Length == 0) continue;
+                }
+                data.Append(line).Append('\n');
+                if (data.Length > 1024 * 1024) throw new ModelException("服务返回的数据过大，请缩短选区后重试。");
+            }
+            if (events && !parser.Completed) throw new ModelException("连接提前结束，请重试。");
+            if (!parser.HasText) throw new ModelException("模型没有返回可见正文，请重试或检查模型设置。");
         }
 
         private static async Task<string> ReadLineAsync(StreamReader reader, CancellationToken cancellation)
@@ -207,6 +231,9 @@ namespace Jupang
             int code = (int)status;
             if (code >= 300 && code < 400) return new ModelException("服务要求重定向。为保护 Key，请在设置中直接填写正确的 HTTPS 地址。", true);
             if (code == 401 || code == 403) return new ModelException("Key 无效，或此账户没有模型权限。请检查连接。", true);
+            if (code == 402) return new ModelException("服务商提示余额或额度不足，请检查账户或切换模型。", true);
+            if (code == 408 || code == 504) return new ModelException("服务响应超时，请稍后重试。");
+            if (code == 413) return new ModelException("请求内容超过服务商的长度限制，请缩短选区或对话。");
             if (code == 400 || code == 404 || code == 422) return new ModelException("模型 ID、API 地址或请求协议不被服务接受，请检查连接。", true);
             if (code == 429) return new ModelException("服务限流或额度不足，请稍后重试，或到服务商控制台检查额度。");
             return new ModelException("服务暂时无法完成请求（HTTP " + code + "），请重试。");
@@ -238,7 +265,8 @@ namespace Jupang
             if (data == "[DONE]" && provider != Provider.Anthropic && provider != Provider.Gemini) { Completed = true; return ""; }
             object root;
             try { root = new JavaScriptSerializer { MaxJsonLength = 1024 * 1024 }.DeserializeObject(data); }
-            catch (ArgumentException) { throw new ModelException("返回内容不符合此服务的协议，请检查 API 地址。", true); }
+            catch (Exception error) when (error is ArgumentException || error is InvalidOperationException || error is FormatException || error is OverflowException)
+            { throw new ModelException("返回内容不符合此服务的协议，请检查 API 地址。", true); }
             if (Get(root, "error") != null || Str(Get(root, "type")) == "error")
                 throw new ModelException("服务在回答期间返回错误，请重试或检查连接。");
             var text = new StringBuilder();
@@ -279,8 +307,9 @@ namespace Jupang
             }
             if (!streaming) Completed = true;
             FinishError = incomplete;
-            if (text.Length > 0) HasText = true;
-            return text.ToString();
+            string result = text.ToString();
+            if (!string.IsNullOrWhiteSpace(result)) HasText = true;
+            return result;
         }
     }
 }

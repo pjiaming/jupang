@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -19,6 +20,7 @@ namespace Jupang
         public TextAction Action;
         public TranslationTarget Target;
         public string Text = "", Error;
+        public string RecoveryLabel;
         public AnswerStatus Status;
         public bool OpenSettings;
         public List<ExplanationTurn> Explanation;
@@ -32,6 +34,10 @@ namespace Jupang
 
     internal sealed class SelectionSession : IDisposable
     {
+        internal const int SelectionLimit = 8000;
+        internal const string SelectionLimitMessage = "选区超过 8,000 个字符，请缩短后重新划词。";
+        internal const int QuestionLimit = 2000;
+        internal const string QuestionLimitMessage = "每次追问最多 2,000 个字符，请缩短后发送。";
         private readonly object gate = new object();
         private readonly Dictionary<Tuple<TextAction, TranslationTarget>, Answer> completed = new Dictionary<Tuple<TextAction, TranslationTarget>, Answer>();
         private readonly IModelClient client;
@@ -41,9 +47,28 @@ namespace Jupang
         private int version;
         private bool disposed;
         private Answer current;
+        private StringBuilder incoming;
         public event Action Changed;
         public SelectionSession(string selection, IModelClient client) { this.selection = selection; this.client = client; }
-        public Answer Current { get { lock (gate) return current == null ? null : current.Clone(); } }
+        public Answer Current
+        {
+            get
+            {
+                lock (gate)
+                {
+                    SnapshotText();
+                    return current == null ? null : current.Clone();
+                }
+            }
+        }
+
+        // Materialize the accumulated text only when the UI paints or a request ends.
+        private void SnapshotText()
+        {
+            if (incoming == null || current.Status != AnswerStatus.Streaming || current.Text.Length == incoming.Length) return;
+            current.Text = incoming.ToString();
+            SyncExplanation();
+        }
 
         public static int CodePointCount(string value)
         {
@@ -99,15 +124,17 @@ namespace Jupang
                     cached = !retry && completed.TryGetValue(cacheKey, out current);
                     if (!cached) current = new Answer { Action = action, Target = target, Status = AnswerStatus.Waiting };
                 }
-                request = pending = cached ? null : new CancellationTokenSource();
                 text = selection;
                 history = action == TextAction.Explain ? ExplanationHistory() : null;
-                if (!cached && CodePointCount(text) > 8000)
+                if (!cached && CodePointCount(text) > SelectionLimit)
                 {
                     current.Status = AnswerStatus.Error;
-                    current.Error = "选区超过 8,000 个 Unicode 码点，请缩短后重新选择。";
+                    current.Error = SelectionLimitMessage;
+                    current.RecoveryLabel = "";
                     SyncExplanation();
+                    cached = true;
                 }
+                request = pending = cached ? null : new CancellationTokenSource();
             }
             Notify();
             if (cached) return Task.CompletedTask;
@@ -118,7 +145,7 @@ namespace Jupang
         {
             question = (question ?? "").Trim();
             if (question.Length == 0) throw new ArgumentException("请先输入想继续了解的问题。");
-            if (CodePointCount(question) > 2000) throw new ArgumentException("每次追问最多 2,000 个字，请缩短后发送。");
+            if (CodePointCount(question) > QuestionLimit) throw new ArgumentException(QuestionLimitMessage);
             CancellationTokenSource request;
             IReadOnlyList<ConversationMessage> history;
             int ticket;
@@ -162,16 +189,16 @@ namespace Jupang
         {
             try
             {
-                if (CodePointCount(text) > 8000) return;
                 await client.StreamAsync(connection, key, text, action, chunk =>
                 {
                     lock (gate)
                     {
                         if (disposed || version != ticket || request.IsCancellationRequested) return Task.CompletedTask;
-                        if (current.Text.Length + chunk.Length > 200000) throw new ModelException("结果过长，已停止接收。请缩短选区后重试。");
-                        current.Text += chunk;
+                        if (incoming == null) incoming = new StringBuilder();
+                        if (chunk.Length > 200000 - incoming.Length) throw new ModelException("结果过长，已停止接收。请缩短选区后重试。");
+                        incoming.Append(chunk);
+                        if (current.Status == AnswerStatus.Waiting && string.IsNullOrWhiteSpace(chunk)) return Task.CompletedTask;
                         current.Status = AnswerStatus.Streaming;
-                        SyncExplanation();
                     }
                     Notify();
                     return Task.CompletedTask;
@@ -179,13 +206,17 @@ namespace Jupang
                 lock (gate)
                 {
                     if (disposed || version != ticket || request.IsCancellationRequested) return;
+                    SnapshotText();
+                    incoming = null;
+                    if (current.Text.Length == 0) throw new ModelException("模型没有返回可见正文，请重试或检查模型设置。");
                     current.Status = AnswerStatus.Complete;
                     SyncExplanation();
                     if (action == TextAction.Translate) completed[Tuple.Create(action, target)] = current.Clone();
                 }
                 Notify();
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+            catch (OperationCanceledException) { Fail(ticket, "等待响应超时，请重试。", false); }
             catch (ModelException error) { Fail(ticket, error.Message, error.OpenSettings); }
             catch (Exception error) when (error is System.Net.Http.HttpRequestException || error is System.IO.IOException)
             { Fail(ticket, "连接已中断，请检查网络后重试。", false); }
@@ -209,22 +240,31 @@ namespace Jupang
         private void CancelPending()
         {
             if (pending == null) return;
-            pending.Cancel();
+            var request = pending;
+            pending = null;
+            version++;
+            SnapshotText();
+            incoming = null;
             if (current != null && (current.Status == AnswerStatus.Waiting || current.Status == AnswerStatus.Streaming))
             {
                 current.Status = AnswerStatus.Error;
-                current.Error = current.Text.Length == 0 ? "回答已停止，可重试。" : "结果未完整接收。回答已停止，可重试。";
+                current.Error = StoppedMessage(current.Action);
                 SyncExplanation();
             }
+            request.Cancel();
         }
 
-        public void StopExplanation()
+        internal static string StoppedMessage(TextAction action)
+        {
+            return action == TextAction.Translate ? "翻译已停止，可重试。" : "回答已停止，可重试。";
+        }
+
+        public void Stop()
         {
             lock (gate)
             {
-                if (disposed || current == null || current.Action != TextAction.Explain || pending == null) return;
+                if (disposed || current == null || pending == null) return;
                 CancelPending();
-                version++;
             }
             Notify();
         }
@@ -234,6 +274,8 @@ namespace Jupang
             lock (gate)
             {
                 if (disposed || ticket != version) return;
+                SnapshotText();
+                incoming = null;
                 current.Status = AnswerStatus.Error;
                 current.Error = current.Text.Length == 0 ? message : "结果未完整接收。" + message;
                 current.OpenSettings = settings;
@@ -253,6 +295,7 @@ namespace Jupang
                 pending = null;
                 selection = null;
                 current = null;
+                incoming = null;
                 completed.Clear();
                 explanation.Clear();
                 Changed = null;

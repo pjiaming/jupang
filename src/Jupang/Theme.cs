@@ -66,14 +66,13 @@ namespace Jupang
             // High contrast retains the system's designated highlight.
             if (!highContrast) accent = dark ? Color.FromRgb(184, 184, 184) : Color.FromRgb(72, 72, 72);
             Color surface = highContrast ? background : dark ? Color.FromRgb(52, 52, 52) : Color.FromRgb(248, 248, 248);
-            Color ink = highContrast ? foreground : dark ? Color.FromRgb(232, 232, 232) : Color.FromRgb(41, 41, 41);
-            Color accentFill = highContrast ? accent : Legible(accent, Colors.White, 4.5);
+            Color ink = highContrast ? foreground : dark ? Color.FromRgb(238, 238, 238) : Color.FromRgb(37, 37, 37);
+            Color accentFill = highContrast ? accent : dark ? Color.FromRgb(233, 233, 233) : Color.FromRgb(52, 52, 52);
             Color accentInk = highContrast ? ink : Legible(accent, surface, 4.5);
-            // Lift the dark surface first, then add only a little accent. Filled
-            // states stay distinct without turning each action into an outlined pill.
-            Color selection = highContrast ? accent : dark ? Mix(accentInk, Mix(ink, surface, 0.21), 0.05) : Colors.White;
-            Color hover = highContrast ? surface : dark ? Mix(accentInk, Mix(ink, surface, 0.16), 0.04) : Mix(ink, surface, 0.08);
-            Color pressed = highContrast ? surface : dark ? Mix(accentInk, Mix(ink, surface, 0.24), 0.05) : Mix(ink, surface, 0.14);
+            // Use a neutral track and selection, with the system highlight in high contrast.
+            Color selection = highContrast ? accent : dark ? Color.FromRgb(85, 85, 85) : Colors.White;
+            Color hover = highContrast ? accent : Mix(ink, surface, dark ? 0.16 : 0.08);
+            Color pressed = highContrast ? accent : Mix(ink, surface, dark ? 0.24 : 0.14);
             if (dark && !highContrast) accentInk = Legible(accentInk, pressed, 3);
             Set("Surface", surface);
             Color menuSurface = highContrast ? surface : dark ? Color.FromRgb(38, 38, 38) : Color.FromRgb(252, 252, 252);
@@ -87,24 +86,32 @@ namespace Jupang
             Set("WindowSurface", glass ? WithAlpha(surface, 232) : surface);
             Set("Ink", ink);
             Set("Muted", highContrast ? ink : Mix(ink, surface, dark ? 0.78 : 0.75));
+            Set("Hint", highContrast ? ink : dark ? Color.FromRgb(171, 171, 171) : Color.FromRgb(110, 110, 110));
+            Set("Success", highContrast ? ink : dark ? Color.FromRgb(138, 222, 184) : Color.FromRgb(22, 108, 78));
             Set("ToolbarIcon", highContrast ? ink : dark ? Mix(ink, surface, 0.92) : accentInk);
-            Set("Line", highContrast ? ink : WithAlpha(ink, dark ? (byte)40 : (byte)28));
+            Set("Line", highContrast ? ink : WithAlpha(ink, dark ? (byte)52 : (byte)36));
             Set("Rule", highContrast ? ink : WithAlpha(ink, dark ? (byte)18 : (byte)22));
             Set("Field", highContrast ? surface : dark ? Color.FromArgb(210, 38, 38, 38) : Color.FromArgb(225, 255, 255, 255));
             Set("FieldHoverLine", highContrast ? ink : Mix(ink, surface, 0.34));
             Set("Secondary", highContrast ? surface : WithAlpha(ink, 14));
             Set("SegmentTrack", highContrast ? surface : dark ? Color.FromRgb(42, 42, 42) : Color.FromRgb(233, 233, 233));
+            Set("ModelSurface", highContrast ? surface : dark ? Color.FromRgb(42, 42, 42) : Colors.White);
+            Set("CurrentModelSurface", highContrast ? surface : dark ? Color.FromRgb(62, 62, 62) : Colors.White);
+            Set("ModelAction", highContrast ? surface : dark ? Color.FromRgb(75, 75, 75) : Color.FromRgb(241, 241, 241));
             Set("Selection", selection);
             Set("SelectionLine", highContrast ? ink : Colors.Transparent);
-            Set("SelectionInk", highContrast ? ContrastingInk(accent) : Legible(accent, selection, 4.5));
+            Set("SelectionInk", highContrast ? ContrastingInk(accent) : ink);
             Set("Hover", hover);
             Set("Pressed", pressed);
+            Set("HoverInk", highContrast ? ContrastingInk(accent) : ink);
             Set("AccentInk", accentInk);
             Set("AccentMark", highContrast ? accent : dark ? Legible(accent, surface, 3) : Color.FromRgb(133, 133, 133));
             Set("AccentFill", accentFill);
-            Set("AccentHover", highContrast ? accentFill : Mix(Colors.Black, accentFill, 0.08));
-            Set("AccentPressed", highContrast ? accentFill : Mix(Colors.Black, accentFill, 0.16));
+            Set("AccentHover", highContrast ? accentFill : Mix(surface, accentFill, 0.12));
+            Set("AccentPressed", highContrast ? accentFill : Mix(surface, accentFill, 0.20));
             Set("OnAccent", ContrastingInk(accentFill));
+            Set("Bubble", highContrast ? surface : Mix(ink, surface, dark ? 0.12 : 0.07));
+            resources["DisabledOpacity"] = highContrast ? 1.0 : 0.46;
             Set("ScrollThumb", highContrast ? ink : Mix(ink, surface, 0.50));
             Set("Error", highContrast ? ink : dark ? Color.FromRgb(255, 163, 156) : Color.FromRgb(176, 42, 36));
             resources["WindowAppearance"] = new WindowAppearance { Dark = dark, Glass = glass, BorderColor = highContrast ? ink.R | ink.G << 8 | ink.B << 16 : unchecked((int)0xFFFFFFFE) };

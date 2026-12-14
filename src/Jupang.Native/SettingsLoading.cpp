@@ -1,4 +1,5 @@
 #include "SettingsLoading.h"
+#include "LoadingIndicator.h"
 #include <uxtheme.h>
 
 namespace Jupang {
@@ -16,15 +17,16 @@ SettingsLoading::SettingsLoading(HINSTANCE instance, std::function<void()> cance
         0, 0, 28, 28, hwnd, HMENU(1), instance, nullptr);
 }
 SettingsLoading::~SettingsLoading() { DestroyWindow(hwnd); }
-void SettingsLoading::show(bool manage, const Preferences& preferences) {
-    management = manage; prefs = preferences;
+void SettingsLoading::show(const Preferences& preferences) {
+    prefs = preferences;
     POINT cursor{}; GetCursorPos(&cursor); scale = ScaleAt(cursor); Rect work = WorkAt(cursor);
     int width = int(std::round(std::min(440 * scale, work.w))), height = int(std::round(std::min(220 * scale, work.h)));
     ApplyMaterial(hwnd, IsDark(prefs.theme), false);
     SetWindowPos(hwnd, HWND_TOP, int(work.x + (work.w-width)/2), int(work.y + (work.h-height)/2), width, height, SWP_NOACTIVATE);
-    SetWindowPos(close, nullptr, width-int(57*scale), int(29*scale), int(28*scale), int(28*scale), SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(close, nullptr, width-int(52*scale), int(22*scale), int(28*scale), int(28*scale), SWP_NOZORDER | SWP_NOACTIVATE);
     ShowWindow(hwnd, SW_SHOWNORMAL); SetForegroundWindow(hwnd); SetFocus(hwnd);
-    SetTimer(hwnd, 1, 80, nullptr); InvalidateRect(hwnd, nullptr, FALSE); UpdateWindow(hwnd);
+    if (LoadingAnimationEnabled()) SetTimer(hwnd, 1, 32, nullptr);
+    InvalidateRect(hwnd, nullptr, FALSE); UpdateWindow(hwnd);
     Trace("settings loading painted");
 }
 void SettingsLoading::hide() { KillTimer(hwnd, 1); ShowWindow(hwnd, SW_HIDE); }
@@ -37,14 +39,15 @@ void SettingsLoading::paint() {
     HDC dc{}; auto buffer = BeginBufferedPaint(target, &bounds, BPBF_TOPDOWNDIB, nullptr, &dc);
     if (buffer) {
         Graphics graphics(dc); graphics.Clear(Surface(IsDark(prefs.theme))); graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+        RECT indicator = LoadingBounds(24, 108, scale);
+        bool indicatorOnly = EqualRect(&paint.rcPaint, &indicator) != FALSE;
         const wchar_t* title[]{ L"模型连接" };
-        const wchar_t* labels[]{ L"正在打开连接设置…", L"正在打开模型管理…" };
         Color color = Ink(IsDark(prefs.theme));
-        if (heading.render(title,1,24,180,40,scale,false)) heading.draw(graphics,0,int(29*scale),int(26*scale),color);
-        if (status.render(labels,2,14,240,32,scale,false)) status.draw(graphics,management?1:0,int(57*scale),int(100*scale),color);
+        if (!indicatorOnly) {
+            if (heading.render(title,1,22,180,40,scale,false)) heading.draw(graphics,0,int(24*scale),int(16*scale),color);
+        }
         graphics.ScaleTransform(float(scale),float(scale));
-        Pen spinner(color,1.5f); spinner.SetStartCap(LineCapRound); spinner.SetEndCap(LineCapRound);
-        graphics.DrawArc(&spinner,29.f,108.f,16.f,16.f,float(GetTickCount64()%1000)*.36f,260.f);
+        DrawLoadingIndicator(graphics, color, 24, 108);
     }
     if (buffer) EndBufferedPaint(buffer, TRUE);
     EndPaint(hwnd, &paint);
@@ -66,7 +69,7 @@ LRESULT CALLBACK SettingsLoading::WindowProc(HWND window, UINT message, WPARAM w
         case WM_PAINT: self->paint(); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_DRAWITEM: self->drawClose(*reinterpret_cast<DRAWITEMSTRUCT*>(lparam)); return TRUE;
-        case WM_TIMER: InvalidateRect(window,nullptr,FALSE); return 0;
+        case WM_TIMER: { auto bounds = LoadingBounds(24, 108, self->scale); InvalidateRect(window,&bounds,FALSE); return 0; }
         case WM_KEYDOWN: if (wparam != VK_ESCAPE) break; [[fallthrough]];
         case WM_CLOSE: self->cancel(); return 0;
         case WM_COMMAND: if (LOWORD(wparam) == 1 && HIWORD(wparam) == BN_CLICKED) { self->cancel(); return 0; } break;

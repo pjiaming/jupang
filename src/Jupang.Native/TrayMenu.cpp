@@ -74,27 +74,30 @@ LRESULT CALLBACK TrayMenu::FrameProc(HWND window, UINT message, WPARAM wparam, L
     }
     return result;
 }
-TrayAction TrayMenu::show(HWND owner, POINT position, const Preferences& preferences) {
+TrayAction TrayMenu::show(HWND owner, POINT position, const Preferences& preferences, bool selectionPaused) {
+    paused = selectionPaused;
     scale = ScaleAt(position); dark = IsDark(preferences.theme); high = HighContrast();
     surface = high ? GetSysColor(COLOR_MENU) : dark ? RGB(38, 38, 38) : RGB(252, 252, 252);
     ink = high ? GetSysColor(COLOR_MENUTEXT) : dark ? RGB(213, 213, 213) : RGB(62, 62, 62);
     hover = high ? GetSysColor(COLOR_HIGHLIGHT) : dark ? RGB(55, 55, 55) : RGB(237, 237, 237);
-    const wchar_t* labels[]{ L"模型连接", L"模型管理", L"主题", L"开机启动", L"退出", L"白色", L"黑色", L"跟随系统" };
-    const TrayAction actions[]{ TrayAction::Connection, TrayAction::Management, TrayAction::None, TrayAction::Startup, TrayAction::Exit,
+    const wchar_t* labels[]{ L"模型连接", L"模型管理", L"主题", L"开机启动", paused ? L"恢复划词" : L"暂停划词", L"退出", L"白色", L"黑色", L"跟随系统" };
+    const TrayAction actions[]{ TrayAction::Connection, TrayAction::Management, TrayAction::None, TrayAction::Startup, TrayAction::ToggleSelection, TrayAction::Exit,
         TrayAction::Light, TrayAction::Dark, TrayAction::System };
-    if (!text.render(labels, 8, 14, 58, 34, scale, false)) return TrayAction::None;
+    static_assert(_countof(labels) == TotalRows && _countof(actions) == TotalRows);
+    if (!text.render(labels, TotalRows, 14, 58, 34, scale, false)) return TrayAction::None;
     main = CreatePopupMenu(); theme = CreatePopupMenu(); background = CreateSolidBrush(surface);
     MENUINFO style{}; style.cbSize = sizeof(style); style.fMask = MIM_BACKGROUND | MIM_STYLE; style.hbrBack = background; style.dwStyle = MNS_NOCHECK;
     for (auto menu : { main, theme }) SetMenuInfo(menu, &style);
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < TotalRows; ++i) {
         auto& row = rows[i]; row.label = labels[i]; row.action = actions[i];
-        row.checked = i == 3 ? StartupEnabled() : i >= 5 && preferences.theme == (i == 5 ? 1 : i == 6 ? 2 : 0);
+        row.checked = row.action == TrayAction::Startup ? StartupEnabled() : i >= MainRows &&
+            preferences.theme == (row.action == TrayAction::Light ? 1 : row.action == TrayAction::Dark ? 2 : 0);
         row.accessible = { MSAA_MENU_SIG, DWORD(wcslen(labels[i])), const_cast<PWSTR>(labels[i]) };
         MENUITEMINFOW item{}; item.cbSize = sizeof(item); item.fMask = MIIM_FTYPE | MIIM_ID | MIIM_DATA | MIIM_STRING | MIIM_STATE;
         item.fType = MFT_OWNERDRAW; item.wID = UINT(actions[i]); item.dwItemData = reinterpret_cast<ULONG_PTR>(&row);
         item.dwTypeData = const_cast<PWSTR>(labels[i]); item.fState = row.checked ? MFS_CHECKED : MFS_UNCHECKED;
         if (i == 2) { item.fMask |= MIIM_SUBMENU; item.hSubMenu = theme; }
-        InsertMenuItemW(i < 5 ? main : theme, UINT(-1), TRUE, &item);
+        InsertMenuItemW(i < MainRows ? main : theme, UINT(-1), TRUE, &item);
     }
     menuHook = SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPSTART, nullptr, PopupStarted,
         GetCurrentProcessId(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT);
@@ -122,7 +125,7 @@ bool TrayMenu::message(UINT message, LPARAM data) {
     if (item->CtlType != ODT_MENU) return false;
     draw(*item); return true;
 }
-static void MenuIcon(Graphics& graphics, int index, Color ink) {
+static void MenuIcon(Graphics& graphics, int index, Color ink, bool paused) {
     Pen pen(ink, 1.3f); pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
     GraphicsPath path;
     if (index == 0) {
@@ -136,6 +139,13 @@ static void MenuIcon(Graphics& graphics, int index, Color ink) {
         path.AddArc(2.f,2.f,12.f,12.f,70,280); path.AddBezier(8.7f,2.1f,5.5f,7.2f,9.f,10.5f,14.f,8.8f);
     } else if (index == 3) {
         path.AddLine(8.f,2.f,8.f,8.f); path.StartFigure(); path.AddArc(2.7f,2.7f,10.6f,10.6f,-53,286);
+    } else if (index == 4) {
+        if (paused) {
+            path.AddLine(4.f,2.5f,13.f,8.f); path.AddLine(13.f,8.f,4.f,13.5f); path.CloseFigure();
+        } else {
+            pen.SetWidth(2.f);
+            path.AddLine(5.f,3.f,5.f,13.f); path.StartFigure(); path.AddLine(11.f,3.f,11.f,13.f);
+        }
     } else {
         path.AddLine(6.7f,2.7f,3.3f,2.7f); path.AddLine(3.3f,2.7f,3.3f,13.3f); path.AddLine(3.3f,13.3f,6.7f,13.3f);
         path.StartFigure(); path.AddLine(6.7f,8.f,14.f,8.f); path.StartFigure(); path.AddLine(11.3f,5.3f,14.f,8.f); path.AddLine(14.f,8.f,11.3f,10.7f);
@@ -148,7 +158,7 @@ void TrayMenu::draw(const DRAWITEMSTRUCT& item) {
     SolidBrush base(Color(255,GetRValue(surface),GetGValue(surface),GetBValue(surface)));
     graphics.FillRectangle(&base, item.rcItem.left, item.rcItem.top, item.rcItem.right-item.rcItem.left, item.rcItem.bottom-item.rcItem.top);
     bool selected = (item.itemState & ODS_SELECTED) != 0;
-    float x = float(item.rcItem.left) / float(scale), y = float(item.rcItem.top) / float(scale) + (index == 4 ? 6.f : 0);
+    float x = float(item.rcItem.left) / float(scale), y = float(item.rcItem.top) / float(scale) + (row->action == TrayAction::Exit ? 6.f : 0);
     graphics.ScaleTransform(float(scale),float(scale));
     if (selected) {
         SolidBrush fill(Color(255,GetRValue(hover),GetGValue(hover),GetBValue(hover)));
@@ -159,11 +169,11 @@ void TrayMenu::draw(const DRAWITEMSTRUCT& item) {
     COLORREF foreground = selected && high ? GetSysColor(COLOR_HIGHLIGHTTEXT) : ink;
     SetTextColor(item.hDC, foreground); SetBkColor(item.hDC, selected ? hover : surface);
     Color color(255,GetRValue(foreground),GetGValue(foreground),GetBValue(foreground));
-    if (index < 5) { auto state=graphics.Save(); graphics.TranslateTransform(x+10,y+9); MenuIcon(graphics,index,color); graphics.Restore(state); }
+    if (index < MainRows) { auto state=graphics.Save(); graphics.TranslateTransform(x+10,y+9); MenuIcon(graphics,index,color,paused); graphics.Restore(state); }
     text.draw(graphics,index,int(std::round((x+34)*scale)),int(std::round(y*scale)),color);
     Pen pen(color,1.3f); pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
     float right = float(item.rcItem.right)/float(scale)-12;
-    if (row->checked) { float start = index < 5 ? right-7 : x+11; graphics.DrawLine(&pen,start,y+17,start+3,y+20); graphics.DrawLine(&pen,start+3,y+20,start+9,y+13); }
+    if (row->checked) { float start = index < MainRows ? right-7 : x+11; graphics.DrawLine(&pen,start,y+17,start+3,y+20); graphics.DrawLine(&pen,start+3,y+20,start+9,y+13); }
     if (index == 2) arrowDirty = true;
     if (!painted) { painted=true; Trace("tray painted"); }
 }

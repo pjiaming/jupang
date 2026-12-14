@@ -4,6 +4,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Threading;
 
 namespace Jupang
 {
@@ -37,16 +38,31 @@ namespace Jupang
         private ConnectionStore connections;
         private PopupWindow popup;
         private SettingsWindow settings;
-        private SelectionSnapshot selected;
+        private SelectionSnapshot selected, deferredSelection;
         private SelectionSession session;
         private TextAction currentAction;
         private TranslationTarget translationTarget;
         private int renderQueued;
+        private readonly DispatcherTimer renderTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(33) };
+        private readonly DispatcherTimer sizeTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(450) };
+        private int readingSize;
         private int settingsRequest;
         private bool exiting;
-        internal ResidentUi Resident { get; set; }
+        internal IResidentUi Resident { get; set; }
 
-        internal JupangApplication() { ShutdownMode = ShutdownMode.OnExplicitShutdown; }
+        internal JupangApplication(ConnectionStore connections = null, ModelClient client = null)
+        {
+            this.connections = connections;
+            this.client = client;
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            sizeTimer.Tick += (s, e) => SaveReadingSize();
+            renderTimer.Tick += (s, e) =>
+            {
+                renderTimer.Stop();
+                Interlocked.Exchange(ref renderQueued, 0);
+                if (!exiting && session != null && selected != null) popup.Render(session.Current);
+            };
+        }
         protected override void OnStartup(StartupEventArgs args)
         {
             base.OnStartup(args);
@@ -54,10 +70,14 @@ namespace Jupang
             {
                 Ui.InstallStyles(Resources);
                 theme = new Theme(Resources, Dispatcher);
-                string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Jupang", "connections.xml");
-                connections = new ConnectionStore(new XmlConfigurationFile(path), new WindowsCredentialStore());
+                if (connections == null)
+                {
+                    string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Jupang", "connections.xml");
+                    connections = new ConnectionStore(new XmlConfigurationFile(path), new WindowsCredentialStore());
+                }
                 theme.SetPreference(connections.Configuration.ThemePreference);
                 translationTarget = connections.Configuration.TranslationTarget;
+                readingSize = connections.Configuration.ReadingSize;
                 Resident.Received += ReceiveResidentCommand;
                 Resident.Start();
                 if (connections.MigrationWarning != null) MessageBox.Show(connections.MigrationWarning, "句旁", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -72,7 +92,13 @@ namespace Jupang
         private void CreatePopup()
         {
             if (popup != null) return;
-            popup = new PopupWindow(translationTarget);
+            popup = new PopupWindow(translationTarget, readingSize);
+            popup.ReadingSizeChanged += size =>
+            {
+                readingSize = size;
+                sizeTimer.Stop();
+                sizeTimer.Start();
+            };
             popup.ActionRequested += action => { currentAction = action; RunAction(false); };
             popup.TranslationTargetRequested += target =>
             {
@@ -87,19 +113,34 @@ namespace Jupang
             popup.RetryRequested += () => RunAction(true);
             popup.QuestionSubmitted += ContinueExplanation;
             popup.RegenerateRequested += RegenerateExplanation;
-            popup.StopRequested += () => { if (session != null) session.StopExplanation(); };
-            popup.SettingsRequested += () => OpenSettings(false, true);
+            popup.StopRequested += StopGeneration;
+            popup.SettingsRequested += OpenModelSettings;
             popup.Dismissed += ClearSelection;
+            // Alt+F4 closes the HWND. A closed WPF window cannot be shown again.
+            popup.Closed += (s, e) =>
+            {
+                popup = null;
+                ClearSelection();
+                PublishResidentState();
+            };
             popup.IsVisibleChanged += (s, e) => PublishResidentState();
             popup.PinChanged += PublishResidentState;
             popup.Presented += gesture => Resident.Send(ResidentEvent.Presented, unchecked((int)gesture));
         }
-        internal void ShowSettings() { OpenSettings(false); }
+        private void SaveReadingSize()
+        {
+            sizeTimer.Stop();
+            try { connections.SaveReadingSize(readingSize); }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+            {
+                if (!exiting && popup != null && popup.IsVisible) popup.ShowReadingHint("字号未保存");
+            }
+        }
         private void PublishResidentState()
         {
             if (exiting) return;
             int state = (popup != null && popup.IsVisible ? 1 : 0) | (popup != null && popup.IsPinned ? 2 : 0) | (settings != null && settings.IsVisible ? 4 : 0);
-            Resident.State(state);
+            Resident.Send(ResidentEvent.State, state);
         }
         private void ReceiveResidentCommand(ResidentCommand command, BinaryReader packet)
         {
@@ -111,12 +152,12 @@ namespace Jupang
                     var snapshot = ResidentUi.ReadSelection(packet);
                     if (popup != null && popup.IsPinned) break;
                     CreatePopup();
-                    ClearSelection(); selected = snapshot; currentAction = (TextAction)action;
+                    ClearSelection(); selected = deferredSelection = snapshot; currentAction = (TextAction)action;
                     popup.ShowSelection(snapshot, (TextAction)action);
                     popup.Render(new Answer { Action = currentAction, Target = translationTarget, Status = AnswerStatus.Waiting });
                     Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
                     {
-                        if (!exiting && selected == snapshot && currentAction == (TextAction)action) RunAction(false);
+                        if (!exiting && deferredSelection == snapshot) RunAction(false);
                     }));
                     break;
                 case ResidentCommand.Settings:
@@ -142,6 +183,11 @@ namespace Jupang
             }
             PublishResidentState();
         }
+        private void OpenModelSettings()
+        {
+            var config = connections.Configuration;
+            OpenSettings(config.Active == null && config.Connections.Count > 0, config.Active != null);
+        }
         private void OpenSettings(bool manage, bool editActive = false, int request = 0)
         {
             if (exiting || connections == null) return;
@@ -157,13 +203,18 @@ namespace Jupang
             }
             settings = new SettingsWindow(connections, manage);
             var opened = settings;
+            // A pinned card must not cover the connection form it opened.
+            settings.Activated += (s, e) => { if (popup != null) popup.Topmost = false; };
+            settings.Deactivated += (s, e) => { if (popup != null) popup.Topmost = true; };
             settings.Presented += () => { if (settings == opened && settingsRequest != 0) Resident.Send(ResidentEvent.SettingsPresented, settingsRequest); };
             if (editActive && connections.Configuration.Active != null) settings.EditConnection(connections.Configuration.Active.Id);
             settings.ConnectionChanged += affectsActiveConnection =>
             {
+                Resident.Send(ResidentEvent.Configuration);
                 if (!affectsActiveConnection) return;
+                deferredSelection = null;
                 if (session != null) { session.Dispose(); session = null; }
-                if (selected != null) popup.ShowConfigurationNeeded(currentAction, connections.Configuration.Active != null, translationTarget);
+                if (selected != null && !selected.TooLong) popup.ShowConfigurationNeeded(currentAction, connections.Configuration.Active != null, translationTarget);
             };
             settings.Closed += (s, e) => { settings = null; Resident.Send(ResidentEvent.Configuration); PublishResidentState(); };
             settings.ShowActivated = request == 0;
@@ -188,9 +239,11 @@ namespace Jupang
         private async void RunAction(bool retry)
         {
             if (selected == null || exiting) return;
-            if (SelectionSession.CodePointCount(selected.Text) > 8000)
+            deferredSelection = null;
+            if (selected.TooLong)
             {
-                popup.Render(new Answer { Action = currentAction, Target = translationTarget, Status = AnswerStatus.Error, Error = "选区超过 8,000 个 Unicode 码点，请缩短后重新选择。" });
+                popup.Render(new Answer { Action = currentAction, Target = translationTarget, Status = AnswerStatus.Error,
+                    Error = SelectionSession.SelectionLimitMessage, RecoveryLabel = "" });
                 return;
             }
             string key;
@@ -200,7 +253,7 @@ namespace Jupang
             if (connection == null || string.IsNullOrWhiteSpace(key))
             {
                 popup.ShowConfigurationNeeded(currentAction, false, translationTarget);
-                OpenSettings(false, connection != null);
+                OpenModelSettings();
                 return;
             }
             if (session == null)
@@ -211,14 +264,20 @@ namespace Jupang
             }
             await session.RunAsync(currentAction, connection.Clone(), key, retry, translationTarget);
         }
+        private void StopGeneration()
+        {
+            if (deferredSelection != null)
+            {
+                deferredSelection = null;
+                popup.Render(new Answer { Action = currentAction, Target = translationTarget, Status = AnswerStatus.Error,
+                    Error = SelectionSession.StoppedMessage(currentAction) });
+            }
+            else if (session != null) session.Stop();
+        }
         private void QueueRender()
         {
             if (Interlocked.Exchange(ref renderQueued, 1) != 0) return;
-            Dispatcher.BeginInvoke(new Action(() =>
-            {
-                Interlocked.Exchange(ref renderQueued, 0);
-                if (!exiting && session != null && selected != null) popup.Render(session.Current);
-            }));
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => { if (!exiting) renderTimer.Start(); }));
         }
         private async void ContinueExplanation(string question)
         {
@@ -230,7 +289,7 @@ namespace Jupang
             if (connection == null || string.IsNullOrWhiteSpace(key))
             {
                 popup.ShowComposerError("请先确认当前模型连接及 Key，再发送追问。");
-                OpenSettings(false, connection != null);
+                OpenModelSettings();
                 return;
             }
             try
@@ -251,7 +310,7 @@ namespace Jupang
             if (connection == null || string.IsNullOrWhiteSpace(key))
             {
                 popup.ShowComposerError("请先确认当前模型连接及 Key，再重新生成。");
-                OpenSettings(false, connection != null);
+                OpenModelSettings();
                 return;
             }
             try { await session.RegenerateExplanationAsync(index, connection.Clone(), key); }
@@ -260,11 +319,13 @@ namespace Jupang
         private void ClearSelection()
         {
             if (session != null) { session.Dispose(); session = null; }
-            selected = null;
+            selected = deferredSelection = null;
         }
         protected override void OnExit(ExitEventArgs args)
         {
             exiting = true;
+            if (sizeTimer.IsEnabled) SaveReadingSize();
+            renderTimer.Stop();
             ClearSelection();
             if (client != null) client.Dispose();
             if (theme != null) theme.Dispose();
